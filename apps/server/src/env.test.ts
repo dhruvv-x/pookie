@@ -5,7 +5,6 @@ const valid = {
   MONGO_URI: 'mongodb://127.0.0.1:27017/pookie',
   REDIS_URL: 'redis://127.0.0.1:6379',
   JWT_ACCESS_SECRET: 'a'.repeat(40),
-  PHONE_HASH_PEPPER: 'b'.repeat(40),
   CORS_ORIGINS: 'http://localhost:8081, https://app.example.com',
 };
 
@@ -16,6 +15,7 @@ describe('parseEnv', () => {
     expect(env.ACCESS_TOKEN_TTL_SECONDS).toBe(900);
     expect(env.CORS_ORIGINS).toEqual(['http://localhost:8081', 'https://app.example.com']);
     expect(env.S3_BUCKET).toBeUndefined();
+    expect(env.GOOGLE_WEB_CLIENT_ID).toBeUndefined();
   });
 
   it('refuses to start without required secrets', () => {
@@ -35,5 +35,22 @@ describe('parseEnv', () => {
 
   it('treats blank optional values as undefined', () => {
     expect(parseEnv({ ...valid, S3_BUCKET: '  ' }).S3_BUCKET).toBeUndefined();
+  });
+
+  it('still accepts an old Phase 1 .env that has PHONE_HASH_PEPPER (it is ignored)', () => {
+    const env = parseEnv({ ...valid, PHONE_HASH_PEPPER: 'b'.repeat(40) });
+    expect('PHONE_HASH_PEPPER' in env).toBe(false);
+  });
+
+  it('requires GOOGLE_WEB_CLIENT_ID only in production', () => {
+    expect(() => parseEnv({ ...valid, NODE_ENV: 'production' })).toThrow(/GOOGLE_WEB_CLIENT_ID/);
+    const env = parseEnv({
+      ...valid,
+      NODE_ENV: 'production',
+      GOOGLE_WEB_CLIENT_ID: 'web-123.apps.googleusercontent.com',
+      GOOGLE_ANDROID_CLIENT_ID: 'android-123.apps.googleusercontent.com',
+    });
+    expect(env.GOOGLE_WEB_CLIENT_ID).toContain('web-123');
+    expect(env.GOOGLE_ANDROID_CLIENT_ID).toContain('android-123');
   });
 });

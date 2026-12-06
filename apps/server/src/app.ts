@@ -9,8 +9,13 @@ import { getRedis } from './config/redis';
 import { logger } from './config/logger';
 import { errorHandler, notFoundHandler } from './middleware/error';
 import { makeLimiter } from './middleware/rateLimit';
+import { createAuthRouter } from './routes/auth';
+import { createDevicesRouter } from './routes/devices';
+import { createUsersRouter } from './routes/users';
+import type { AuthDeps } from './services/auth';
+import { buildDeps } from './services/container';
 
-export function createApp(): Express {
+export function createApp(deps: AuthDeps = buildDeps()): Express {
   const env = getEnv();
   const app = express();
 
@@ -56,7 +61,9 @@ export function createApp(): Express {
     res.status(ok ? 200 : 503).json({ ok, mongo, redis: redisOk });
   });
 
-  // Phase 2+ mounts: /api/auth, /api/devices, /api/users ...
+  app.use('/api/auth', createAuthRouter(deps));
+  app.use('/api/devices', createDevicesRouter(deps));
+  app.use('/api/users', createUsersRouter(deps));
 
   app.use(notFoundHandler);
   app.use(errorHandler);

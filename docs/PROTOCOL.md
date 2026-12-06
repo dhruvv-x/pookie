@@ -149,7 +149,8 @@ a contact's device list or keys change.
 | Message size, class (`text`/`media`/`control`) | padding is NOT implemented |
 | Group membership and roles | needed for fan-out |
 | Device list, platform, FCM token, last seen | |
-| Hashed phone number (HMAC with server pepper) | raw number only passes through Firebase Auth |
+| Email address, display name, about | email is the account identifier and the contact-discovery key (exact match only) |
+| Whether the account has a password and/or a linked Google account | password is stored only as a bcrypt hash |
 | Media blob size and access times | |
 | Presence/typing (ephemeral, to shared-chat users only) | |
 | Block list | |
@@ -171,3 +172,30 @@ edits, deletes, file names, mime types, captions.
 4. **No history transfer** to a new device.
 5. **Metadata is visible** (section 12). Sealed sender and padding are out of scope.
 6. Local DB is encrypted at rest (SQLCipher) but unlocked while the app runs.
+
+## 14. Authentication and sessions (Phase 2a)
+
+Identity is **email + password** or **Google Sign-In**. There is no phone number and no Firebase.
+
+- **Access token:** JWT, HS256 (algorithm pinned on verify), 15 minutes, claims `sub` = user id, `did` = server device id.
+- **Refresh token:** 256 random bits, only its SHA-256 is stored. Every use rotates it (new token, same `family`).
+  Presenting a token that was already used or revoked is treated as theft: the whole family and that device
+  session are revoked. A client that loses the response of a refresh call will therefore have to log in again.
+- **Immediate logout:** every authenticated request (and the future socket handshake) also checks that the device
+  row is not revoked, so a logout does not wait for the 15 minutes.
+- **Devices:** max 5 active per user. The server verifies that `identityKeySignature` is a valid Ed25519 signature,
+  by `signingKey`, over `identityKey`, and rejects the device otherwise. A device uuid cannot be taken over by another user.
+- **Google:** ID token verified against `GOOGLE_WEB_CLIENT_ID` (+ optional Android id), `email_verified` must be true.
+  If the verified email already belongs to a **password** account, **Google wins**: the Google id is linked, the password
+  is deleted and every existing session of that account is revoked. This stops someone who registered a victim's
+  email with a password from keeping access once the real owner signs in with Google.
+- **Login errors** are identical for unknown email, wrong password and Google-only accounts, and a bcrypt comparison
+  always runs. Login and register are rate limited per IP and per email.
+- **Contact lookup:** `GET /api/users/lookup?email=` is exact match only (no prefix/regex), authenticated and rate limited.
+  It returns the user's id, display name and active device public keys (used for fan-out in Phase 3).
+
+Known tradeoffs / backlog:
+- Register answers `409 email_taken` for an existing email (user enumeration). A generic answer needs email verification.
+- Emails are **not verified** on password sign-up (Google emails are). Until verification exists, lookup can return an
+  account whose owner never proved the address; Google-wins limits the damage. Email verification and password reset are backlog.
+- Rate limits are per IP/email/user and live in Redis; there is no account lockout.

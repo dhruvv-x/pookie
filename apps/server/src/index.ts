@@ -4,11 +4,13 @@ import { connectDB, disconnectDB } from './config/db';
 import { getEnv } from './config/env';
 import { logger } from './config/logger';
 import { disconnectRedis, getRedis } from './config/redis';
+import { dropLegacyUserIndexes } from './models/migrations';
 
 async function start(): Promise<void> {
   const env = getEnv(); // exits with a clear message if config is invalid
 
   await connectDB();
+  await dropLegacyUserIndexes();
   await getRedis().ping();
   logger.info('redis connected');
 

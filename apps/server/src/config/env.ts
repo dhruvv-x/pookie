@@ -19,7 +19,13 @@ const envSchema = z.object({
   REDIS_URL: z.string().min(1, 'REDIS_URL is required'),
 
   JWT_ACCESS_SECRET: z.string().min(32, 'JWT_ACCESS_SECRET must be at least 32 characters'),
-  PHONE_HASH_PEPPER: z.string().min(32, 'PHONE_HASH_PEPPER must be at least 32 characters'),
+  // PHONE_HASH_PEPPER (Phase 1) is no longer used. An old .env that still has it keeps working:
+  // zod strips unknown keys, so it is simply ignored.
+
+  // Google Sign-In. Required in production (checked below); optional locally so email login can be
+  // tried before the Google Cloud project exists. /api/auth/google answers 503 until it is set.
+  GOOGLE_WEB_CLIENT_ID: optionalString,
+  GOOGLE_ANDROID_CLIENT_ID: optionalString,
 
   CORS_ORIGINS: z
     .string()
@@ -37,12 +43,19 @@ const envSchema = z.object({
   MESSAGE_RETENTION_DAYS: z.coerce.number().int().min(1).max(365).default(30),
 
   // Optional until the phase that needs them
-  FIREBASE_PROJECT_ID: optionalString,
   S3_ENDPOINT: optionalString,
   S3_REGION: optionalString,
   S3_BUCKET: optionalString,
   S3_ACCESS_KEY_ID: optionalString,
   S3_SECRET_ACCESS_KEY: optionalString,
+}).superRefine((env, ctx) => {
+  if (env.NODE_ENV === 'production' && !env.GOOGLE_WEB_CLIENT_ID) {
+    ctx.addIssue({
+      code: 'custom',
+      path: ['GOOGLE_WEB_CLIENT_ID'],
+      message: 'GOOGLE_WEB_CLIENT_ID is required in production',
+    });
+  }
 });
 
 export type Env = z.infer<typeof envSchema>;
