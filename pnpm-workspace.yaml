@@ -1,0 +1,8 @@
+packages:
+  - "apps/server"
+  - "packages/*"
+# apps/mobile is added to this list in Phase 2 (when it gets a package.json)
+
+# pnpm blocks dependency build scripts by default; esbuild (used by tsx/vitest) needs its postinstall.
+allowBuilds:
+  esbuild: true

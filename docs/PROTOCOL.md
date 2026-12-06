@@ -1,0 +1,173 @@
+# POOKIE Protocol v1
+
+Status: design for Phases 3-10. Implementations MUST follow this document;
+change the doc first, then the code. Bump `PROTOCOL_VERSION` on breaking changes.
+
+## 1. Goals and non-goals
+
+**Goals:** the server never sees plaintext of messages, media, voice notes,
+polls, locations, reactions or edits. Multi-device. Groups. Offline-first.
+
+**Non-goals (v1):** full Double Ratchet / post-compromise security, sealed
+sender, metadata hiding, deniability. See "Known limitations".
+
+## 2. Keys (per DEVICE, not per user)
+
+| Key | Type | Purpose | Where |
+|---|---|---|---|
+| Identity key | X25519 | key agreement | private: SecureStore, public: server |
+| Signing key | Ed25519 | signatures, group sender-key auth | private: SecureStore, public: server |
+| identityKeySignature | Ed25519 sig over identity public key | binds the two keys | uploaded with device |
+| Local DB key | 32 random bytes | SQLCipher key | SecureStore only |
+
+Private keys never leave the device and are never backed up to the server.
+A new login creates a new device with new keys (history is NOT transferable
+in v1; the new device only sees messages sent after it was registered).
+
+## 3. 1:1 messages
+
+Sender has plaintext `P` and the list of target devices
+`D = all active devices of recipient + all OTHER active devices of sender`
+(fetched from the server; the sender verifies `identityKeySignature`).
+
+For each device `d` in `D`:
+
+1. `(eph_sk, eph_pk) = X25519 keypair` (fresh per message per device)
+2. `shared = X25519(eph_sk, d.identityKey)`
+3. `key = HKDF-SHA256(ikm = shared, salt = eph_pk || d.identityKey, info = "pookie-v1-msg", len = 32)`
+4. `nonce = random(24)`
+5. `ciphertext = XChaCha20-Poly1305(key, nonce, P, ad = senderDeviceId || recipientDeviceId || clientId)`
+6. Envelope = `{ deviceId, ephemeralPublicKey, nonce, ciphertext }`
+
+Wire: `sendDirectMessageSchema` in `packages/shared`. The server validates that
+every envelope's `deviceId` belongs to a non-revoked device of the recipient
+or of the sender, and splits envelopes into two inbox entries (see 6).
+
+Plaintext `P` is a versioned, typed payload (text / image / voice / poll /
+location / reaction / edit / delete / receipts ...). The real type exists only
+inside `P`.
+
+## 4. Message classes (what the server may know)
+
+The server stores only a coarse class: `text`, `media`, `control`. Everything
+else (image vs voice vs poll vs location, reactions, edits, deletes) is inside
+the ciphertext. `control` is used for edits, deletes, reactions and key
+messages so that they are indistinguishable from each other.
+
+## 5. Groups (sender keys)
+
+Each member device owns, per group and per `senderKeyEpoch`:
+
+- a random 32-byte **chain key** `CK_0`
+- an Ed25519 **signing key** (the device signing key is reused; signature covers payload + epoch + index)
+
+Message `i`: `MK_i = HMAC(CK_i, 0x01)`, `CK_{i+1} = HMAC(CK_i, 0x02)`;
+`ciphertext = XChaCha20-Poly1305(MK_i, nonce, P)`; sender signs
+`(groupId, epoch, i, nonce, ciphertext)`. One ciphertext for the whole group
+(`groupPayloadSchema`).
+
+Distribution: the chain key is sent to every member device through the 1:1
+channel (section 3) as a `control` message. A new member receives the
+current chain keys from existing members. Receivers keep a bounded window of
+skipped message keys for out-of-order delivery.
+
+Rotation: when a member is removed (or leaves), the server increments
+`Group.senderKeyEpoch`. Every remaining member generates a new chain key and
+redistributes. Messages under an old epoch are not accepted after a grace period.
+
+## 6. Server inbox and sync
+
+One logical message becomes one `Message` document per receiving user's inbox
+(including the sender's own inbox, so the sender's other devices receive it).
+Each inbox has a monotonic `seq` (`Counter`, atomic `$inc`).
+
+- Live: `message:new` push.
+- Reconnect/new session: `sync:request { afterSeq }` returns up to 200 entries
+  with `seq > afterSeq` plus `hasMore`. The client persists the highest `seq`
+  it stored.
+- Idempotency: unique `(owner, sender, clientId)`. A retry with the same
+  `clientId` returns the existing message (never a duplicate).
+- Retention: undelivered ciphertext expires after `MESSAGE_RETENTION_DAYS`
+  (Mongo TTL on `expiresAt`). Disappearing timers use the same field.
+
+## 7. Receipts
+
+- `sent`: server stored the message.
+- `delivered`: a recipient DEVICE sent `message:delivered { seqs }` after
+  durably writing the message locally (not merely "user is online").
+- `read`: recipient sent `message:read` and has read receipts enabled.
+
+## 8. Media
+
+1. Client compresses, picks random `fileKey` (32 bytes).
+2. Encrypts with libsodium `crypto_secretstream_xchacha20poly1305` in 64 KiB
+   chunks; thumbnail encrypted separately with its own key.
+3. Uploads ciphertext via S3/R2 multipart (5 MiB parts, resumable).
+4. Sends `{ mediaId, fileKey, thumbKey, sha256, size, mime, name }` inside the
+   E2EE message payload.
+5. Download: server returns a short-lived presigned URL only to users in
+   `Media.allowedUsers`. Client verifies sha256, then decrypts.
+
+The server sees blob size and upload/download timing, never the content or key.
+
+## 9. Scheduled messages
+
+Encrypted on the device at schedule time and stored as ciphertext
+(`ScheduledMessage`); BullMQ releases it at `scheduledFor`.
+Edit = client uploads a new ciphertext (old job removed). Cancel = status
+`cancelled`.
+
+Edge cases:
+- **Direct:** if the recipient added/removed a device since scheduling, the
+  envelope set is stale. At release time the server checks the device set; on
+  mismatch it marks the job `failed` (reason `device_set_changed`) and the
+  client is notified to re-encrypt and reschedule (v1: user-visible failure).
+- **Group:** if `senderKeyEpoch` changed since scheduling (a member was
+  removed) the ciphertext is under a rotated key and MUST NOT be sent. Same
+  handling: `failed` with `epoch_changed`.
+
+## 10. Push notifications
+
+Data-only FCM, high priority. Payload contains no plaintext, no sender name,
+no conversation id: only `{ type: "sync" }`. The app wakes, runs
+`sync:request`, decrypts locally and shows a local notification (notifee).
+iOS limitation: background wake for data-only pushes is best-effort and can be
+throttled. v1 accepts this; a Notification Service Extension that decrypts
+in-extension is a later hardening step.
+
+## 11. Key verification
+
+Safety number = SHA-512 over both users' sorted `(userId, identityKey)` lists
+(iterated), rendered as 60 digits and a QR code. The app shows a warning when
+a contact's device list or keys change.
+
+## 12. What the server can see (metadata)
+
+| Visible to server | Notes |
+|---|---|
+| Who talks to whom, and when | sender/recipient ids, timestamps |
+| Message size, class (`text`/`media`/`control`) | padding is NOT implemented |
+| Group membership and roles | needed for fan-out |
+| Device list, platform, FCM token, last seen | |
+| Hashed phone number (HMAC with server pepper) | raw number only passes through Firebase Auth |
+| Media blob size and access times | |
+| Presence/typing (ephemeral, to shared-chat users only) | |
+| Block list | |
+| Reports: only what the reporter chose to attach | |
+
+NOT visible: message text, media content, voice, polls, locations, reactions,
+edits, deletes, file names, mime types, captions.
+
+## 13. Known limitations (honest list)
+
+1. **No full forward secrecy.** A fresh sender ephemeral key protects against
+   compromise of the SENDER'S key only. Because the recipient's identity key is
+   long-term, anyone who later steals a recipient device's private key can
+   decrypt stored past ciphertext addressed to it. Upgrade path: signed
+   prekeys that rotate plus one-time prekeys (X3DH-like), then Double Ratchet.
+2. **No post-compromise security** (no ratchet).
+3. **Key transparency is absent:** a malicious server could serve a wrong
+   public key. Mitigation: safety numbers / QR verification and key-change warnings.
+4. **No history transfer** to a new device.
+5. **Metadata is visible** (section 12). Sealed sender and padding are out of scope.
+6. Local DB is encrypted at rest (SQLCipher) but unlocked while the app runs.

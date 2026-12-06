@@ -1,0 +1,64 @@
+import cors from 'cors';
+import express from 'express';
+import type { Express } from 'express';
+import helmet from 'helmet';
+import { pinoHttp } from 'pino-http';
+import { getEnv } from './config/env';
+import { isDbReady } from './config/db';
+import { getRedis } from './config/redis';
+import { logger } from './config/logger';
+import { errorHandler, notFoundHandler } from './middleware/error';
+import { makeLimiter } from './middleware/rateLimit';
+
+export function createApp(): Express {
+  const env = getEnv();
+  const app = express();
+
+  app.disable('x-powered-by');
+  // Behind Render/Railway proxy: needed so rate limiting sees the client IP.
+  app.set('trust proxy', 1);
+
+  app.use(
+    pinoHttp({
+      logger,
+      // No bodies, no query strings (they can carry ids/tokens).
+      serializers: {
+        req: (req) => ({ method: req.method, url: String(req.url).split('?')[0] }),
+        res: (res) => ({ statusCode: res.statusCode }),
+      },
+    }),
+  );
+  app.use(helmet());
+  app.use(
+    cors({
+      origin: env.CORS_ORIGINS,
+      methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE'],
+      allowedHeaders: ['Content-Type', 'Authorization'],
+      maxAge: 600,
+    }),
+  );
+  app.use(makeLimiter('global', 60_000, 300));
+  app.use(express.json({ limit: '100kb' }));
+
+  // Liveness: process is up.
+  app.get('/health', (_req, res) => {
+    res.json({ ok: true });
+  });
+
+  // Readiness: dependencies reachable.
+  app.get('/ready', async (_req, res) => {
+    const mongo = isDbReady();
+    const redisOk = await getRedis()
+      .ping()
+      .then((r) => r === 'PONG')
+      .catch(() => false);
+    const ok = mongo && redisOk;
+    res.status(ok ? 200 : 503).json({ ok, mongo, redis: redisOk });
+  });
+
+  // Phase 2+ mounts: /api/auth, /api/devices, /api/users ...
+
+  app.use(notFoundHandler);
+  app.use(errorHandler);
+  return app;
+}

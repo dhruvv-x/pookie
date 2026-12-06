@@ -1,0 +1,102 @@
+import { z } from 'zod';
+import {
+  DELIVERY_STATUSES,
+  KEY_SIZES,
+  LIMITS,
+  MESSAGE_CLASSES,
+  PLATFORMS,
+} from './constants';
+
+/** Length of a base64 (with padding) string encoding `bytes` raw bytes. */
+const b64Len = (bytes: number) => Math.ceil(bytes / 3) * 4;
+
+export const objectIdSchema = z.string().regex(/^[a-f0-9]{24}$/, 'invalid id');
+export const uuidSchema = z.string().regex(
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i,
+  'invalid uuid',
+);
+export const base64Schema = z.string().regex(/^[A-Za-z0-9+/]+={0,2}$/, 'invalid base64');
+
+const fixedB64 = (bytes: number) =>
+  base64Schema.refine((s) => s.length === b64Len(bytes), `expected ${bytes} bytes`);
+
+export const x25519PublicKeySchema = fixedB64(KEY_SIZES.x25519PublicKey);
+export const ed25519PublicKeySchema = fixedB64(KEY_SIZES.ed25519PublicKey);
+export const ed25519SignatureSchema = fixedB64(KEY_SIZES.ed25519Signature);
+export const nonceSchema = fixedB64(KEY_SIZES.xchachaNonce);
+
+export const ciphertextSchema = base64Schema.max(LIMITS.maxCiphertextB64);
+
+/** One copy of a message, encrypted to exactly one recipient device. */
+export const envelopeSchema = z.object({
+  deviceId: uuidSchema,
+  ephemeralPublicKey: x25519PublicKeySchema,
+  nonce: nonceSchema,
+  ciphertext: ciphertextSchema,
+});
+export type Envelope = z.infer<typeof envelopeSchema>;
+
+/** Group message: ONE ciphertext under the sender's sender-key chain. */
+export const groupPayloadSchema = z.object({
+  senderKeyEpoch: z.number().int().min(0),
+  chainIndex: z.number().int().min(0),
+  nonce: nonceSchema,
+  ciphertext: ciphertextSchema,
+  signature: ed25519SignatureSchema,
+});
+export type GroupPayload = z.infer<typeof groupPayloadSchema>;
+
+export const disappearingSecondsSchema = z
+  .number()
+  .int()
+  .refine((n) => (LIMITS.disappearingPresets as readonly number[]).includes(n), 'unsupported timer');
+
+export const sendDirectMessageSchema = z.object({
+  clientId: z.string().min(8).max(64),
+  to: objectIdSchema,
+  class: z.enum(MESSAGE_CLASSES),
+  envelopes: z.array(envelopeSchema).min(1).max(LIMITS.maxEnvelopesPerMessage),
+  expiresInSeconds: disappearingSecondsSchema.optional(),
+});
+export type SendDirectMessage = z.infer<typeof sendDirectMessageSchema>;
+
+export const sendGroupMessageSchema = z.object({
+  clientId: z.string().min(8).max(64),
+  groupId: objectIdSchema,
+  class: z.enum(MESSAGE_CLASSES),
+  payload: groupPayloadSchema,
+  expiresInSeconds: disappearingSecondsSchema.optional(),
+});
+export type SendGroupMessage = z.infer<typeof sendGroupMessageSchema>;
+
+export const syncRequestSchema = z.object({
+  afterSeq: z.number().int().min(0),
+  limit: z.number().int().min(1).max(LIMITS.maxSyncBatch).default(LIMITS.maxSyncBatch),
+});
+export type SyncRequest = z.infer<typeof syncRequestSchema>;
+
+export const ackDeliveredSchema = z.object({
+  seqs: z.array(z.number().int().min(1)).min(1).max(LIMITS.maxSyncBatch),
+});
+
+export const markReadSchema = z.object({
+  conversationId: z.string().min(1).max(80),
+  upToSeq: z.number().int().min(1),
+});
+
+export const typingSchema = z.object({ to: objectIdSchema, isTyping: z.boolean() });
+
+/** Device public material uploaded after login (Phase 2). */
+export const registerDeviceSchema = z.object({
+  deviceId: uuidSchema,
+  name: z.string().min(1).max(60),
+  platform: z.enum(PLATFORMS),
+  identityKey: x25519PublicKeySchema,
+  signingKey: ed25519PublicKeySchema,
+  /** Ed25519 signature (by signingKey) over the identityKey bytes */
+  identityKeySignature: ed25519SignatureSchema,
+  fcmToken: z.string().min(10).max(4096).optional(),
+});
+export type RegisterDevice = z.infer<typeof registerDeviceSchema>;
+
+export const deliveryStatusSchema = z.enum(DELIVERY_STATUSES);
