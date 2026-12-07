@@ -1,0 +1,45 @@
+{
+  "name": "@pookie/mobile",
+  "version": "0.1.0",
+  "private": true,
+  "main": "expo-router/entry",
+  "scripts": {
+    "start": "expo start --dev-client",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "@expo-google-fonts/inter": "^0.4.0",
+    "@pookie/shared": "workspace:*",
+    "@react-native-google-signin/google-signin": "^15.0.0",
+    "expo": "~54.0.0",
+    "expo-build-properties": "~1.0.0",
+    "expo-constants": "~18.0.0",
+    "expo-dev-client": "~6.0.0",
+    "expo-device": "~8.0.0",
+    "expo-font": "~14.0.0",
+    "expo-haptics": "~15.0.0",
+    "expo-linking": "~8.0.0",
+    "expo-router": "~6.0.0",
+    "expo-secure-store": "~15.0.0",
+    "expo-splash-screen": "~31.0.0",
+    "expo-status-bar": "~3.0.0",
+    "react": "19.1.0",
+    "react-native": "0.81.5",
+    "react-native-libsodium": "^1.5.0",
+    "react-native-reanimated": "~4.1.0",
+    "react-native-safe-area-context": "~5.6.0",
+    "react-native-screens": "~4.16.0",
+    "react-native-worklets": "0.5.1",
+    "zustand": "^5.0.0"
+  },
+  "devDependencies": {
+    "@babel/core": "^7.25.0",
+    "@types/libsodium-wrappers": "^0.7.14",
+    "@types/node": "^22.0.0",
+    "@types/react": "~19.1.0",
+    "libsodium-wrappers": "0.7.15",
+    "typescript": "~5.9.0",
+    "vitest": "^3.0.0"
+  }
+}

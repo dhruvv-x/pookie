@@ -11,3 +11,9 @@ coverage/
 google-services.json
 GoogleService-Info.plist
 serviceAccount*.json
+apps/mobile/android/
+apps/mobile/ios/
+*.apk
+*.aab
+*.keystore
+*.jks

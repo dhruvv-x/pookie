@@ -1,0 +1,29 @@
+{
+  "expo": {
+    "name": "Pookie",
+    "slug": "pookie",
+    "scheme": "pookie",
+    "version": "0.1.0",
+    "orientation": "portrait",
+    "userInterfaceStyle": "automatic",
+    "newArchEnabled": true,
+    "android": {
+      "package": "com.dhruv.pookie"
+    },
+    "ios": {
+      "bundleIdentifier": "com.dhruv.pookie",
+      "supportsTablet": false
+    },
+    "plugins": [
+      "expo-router",
+      [
+        "expo-build-properties",
+        {
+          "android": {
+            "usesCleartextTraffic": true
+          }
+        }
+      ]
+    ]
+  }
+}

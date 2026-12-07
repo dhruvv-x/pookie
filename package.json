@@ -14,7 +14,10 @@
     "dev:server": "pnpm build:shared && pnpm --filter @pookie/server dev",
     "infra:up": "docker compose up -d",
     "infra:down": "docker compose down",
-    "smoke:auth": "pnpm --filter @pookie/server smoke"
+    "smoke:auth": "pnpm --filter @pookie/server smoke",
+    "dev:mobile": "pnpm build:shared && pnpm --filter @pookie/mobile start",
+    "mobile:align": "pnpm --filter @pookie/mobile exec expo install --fix",
+    "second-device": "pnpm --filter @pookie/server second-device"
   },
   "devDependencies": {
     "@eslint/js": "^10.0.1",

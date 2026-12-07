@@ -1,0 +1,99 @@
+# Mobile setup (Phase 2b) - Hinglish walkthrough
+
+Folder aur terminal har step mein likha hai. Sab commands **PowerShell** mein chalao.
+Repo folder = `C:\Users\dhruv\Downloads\pookie-phase1` (neeche "REPO").
+
+## 0. Pehli baar: install + versions align + commit
+```powershell
+cd C:\Users\dhruv\Downloads\pookie-phase1
+pnpm install
+pnpm mobile:align          # Expo apne SDK ke hisaab se sahi library versions set kar deta hai
+pnpm install
+pnpm typecheck; pnpm lint; pnpm test
+git add -A
+git commit -m "Phase 2b: mobile shell + auth"
+```
+`pnpm-lock.yaml` badalti hai, isliye usse bhi commit karo (CI aur EAS dono ko chahiye).
+
+## 1. Server ko phone se reachable banao
+Phone `localhost` nahi dekh sakta. PC ka **LAN IP** chahiye.
+```powershell
+ipconfig
+```
+"Wireless LAN adapter Wi-Fi" ke neeche **IPv4 Address** dekho (jaise `192.168.1.23`). Phone aur PC **same Wi-Fi** par hon.
+
+Firewall (PowerShell **Run as administrator**):
+```powershell
+New-NetFirewallRule -DisplayName "Pookie server 5001" -Direction Inbound -Protocol TCP -LocalPort 5001 -Action Allow -Profile Private
+New-NetFirewallRule -DisplayName "Pookie Metro 8081" -Direction Inbound -Protocol TCP -LocalPort 8081 -Action Allow -Profile Private
+```
+Windows mein Wi-Fi network ka type **Private** hona chahiye (Settings > Network & internet > Wi-Fi > apna network > Private).
+
+Test: server chalao (`docker compose up -d redis`, phir `pnpm dev:server`), phir **phone ke browser** mein
+`http://<tumhara-IP>:5001/health` kholo. `{"ok":true}` dikhna chahiye.
+
+(React Native app `Origin` header nahi bhejta, isliye CORS app ke liye problem nahi hai.)
+
+## 2. Mobile .env
+```powershell
+cd C:\Users\dhruv\Downloads\pookie-phase1\apps\mobile
+Copy-Item .env.example .env
+code .env
+```
+VS Code mein `EXPO_PUBLIC_API_URL=http://<tumhara-IP>:5001` set karo aur save karo.
+`EXPO_PUBLIC_GOOGLE_WEB_CLIENT_ID` neeche step 4 ke baad bharna hai. Is file mein sirf public values aati hain.
+
+## 3. Expo account + EAS + pehli dev build (Android)
+1. https://expo.dev par free account banao.
+2. Terminal (REPO\apps\mobile):
+```powershell
+npm install -g eas-cli
+eas login
+eas init
+eas build --profile development --platform android
+```
+3. Android keystore poochhe to **Yes (generate new)**.
+4. Build cloud mein banta hai: **pehli baar ~15-30 minute** (free plan mein queue bhi lag sakti hai).
+5. Khatam hone par link/QR milta hai: Android phone par kholo, APK download karo, "Install unknown apps" allow karke install karo.
+
+Package name `com.dhruv.pookie` hai (`apps/mobile/app.json`). Pehli build se pehle badalna ho to abhi badlo; Google Cloud mein **wahi** name dena hai.
+
+## 4. Google Cloud Console (Google login)
+1. https://console.cloud.google.com par jao, project dropdown > **New project** > naam `pookie` > Create.
+2. Menu > **APIs & Services > OAuth consent screen** (naye UI mein "Google Auth Platform"): Get started.
+   App name `Pookie`, support email apna, Audience **External**, contact email apna. Create.
+3. Audience / Test users: jab tak app "Testing" mein hai, sirf **test users** login kar sakte hain. Apna Gmail add karo.
+4. **Credentials > Create credentials > OAuth client ID > Application type: Web application** > name `pookie-web` > Create.
+   Jo **Client ID** milta hai (`....apps.googleusercontent.com`) use copy karo. Client secret ki zaroorat nahi.
+5. Is Client ID ko **do jagah** daalo (VS Code mein file kholke naya line add karo):
+   - `apps/server/.env`  ->  `GOOGLE_WEB_CLIENT_ID=<client id>`
+   - `apps/mobile/.env`  ->  `EXPO_PUBLIC_GOOGLE_WEB_CLIENT_ID=<client id>`
+   Server ko Ctrl+C karke dobara chalao.
+6. **SHA-1 nikalo** (pehli build ke baad). REPO\apps\mobile mein:
+```powershell
+eas credentials --platform android
+```
+   Build profile `development` > Keystore > "Set up / view" mein **SHA1 Fingerprint** dikhega, copy karo.
+7. Console > Credentials > Create credentials > OAuth client ID > **Android**: Package name `com.dhruv.pookie`,
+   SHA-1 wahi jo mila. Create. (Optional: is Android client ID ko server `.env` mein `GOOGLE_ANDROID_CLIENT_ID=` ke naam se daal sakte ho.)
+   App ko dobara build karne ki zaroorat nahi; Google ko 5-10 minute lag sakte hain.
+
+**Dhyan:** agar email pehle password se register hai aur wahi email Google se login karoge, to **Google jeet-ta hai**:
+password hata diya jata hai aur us account ke saare purane sessions logout ho jaate hain (app ye bata bhi deta hai).
+
+## 5. App chalana
+```powershell
+cd C:\Users\dhruv\Downloads\pookie-phase1
+pnpm dev:mobile
+```
+Phone par installed **Pookie** app kholo > Metro ka QR scan karo / URL daalo. `.env` badli ho to Metro ko Ctrl+C karke
+`pnpm --filter @pookie/mobile exec expo start --dev-client -c` se chalao.
+
+## 6. Test checklist (Done criteria)
+1. Signup (email) > Home. App poori band karke dobara kholo > abhi bhi login.
+2. Settings > Devices mein "This device" dikhe.
+3. `pnpm second-device` (REPO se): apna email/password daalo, phone ki list dikhegi, phone ka number daalo (logout).
+   Phone par Settings mein neeche kheencho (refresh) ya app background se wapas lao > login screen aana chahiye.
+4. Phir login karo > Settings > **Log out all devices** > login screen.
+5. Google se login (step 4 poora hone ke baad).
+6. `pnpm test` (server 70 tests + mobile tests) pass.

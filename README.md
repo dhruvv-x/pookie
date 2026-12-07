@@ -4,7 +4,7 @@ End-to-end encrypted chat (Expo + Node/Socket.IO/MongoDB). Built phase by phase.
 
 ```
 apps/server      Express 5 + Socket.IO + Mongoose + Redis + BullMQ
-apps/mobile      Expo app (created in Phase 2b)
+apps/mobile      Expo app (dev build, Expo Router, Zustand): login, signup, Google, devices
 packages/shared  zod schemas, constants, socket event types (used by both)
 docs/PROTOCOL.md crypto design and metadata (read this first)
 ```
@@ -13,6 +13,8 @@ docs/PROTOCOL.md crypto design and metadata (read this first)
 - Phase 1 done: monorepo, env validation, shared contracts, all Mongoose schemas, protocol doc, docker compose, CI.
 - Phase 2a done: email + password and Google login, rotating refresh tokens, device registry, exact-email lookup.
   (Auth is email/Google. Phone OTP and Firebase are NOT used.)
+- Phase 2b done: mobile shell (Expo dev build), login/signup/Google, device keys, secure session, Settings > devices.
+  Setup walkthrough (Google Cloud, EAS, LAN, firewall): docs/MOBILE_SETUP.md
 
 ## API (Phase 2a)
 ```
@@ -39,6 +41,14 @@ pnpm infra:up                         # Mongo + Redis
 pnpm dev:server
 curl localhost:5000/health            # {"ok":true}
 curl localhost:5000/ready             # {"ok":true,"mongo":true,"redis":true}
+```
+
+## Mobile (Phase 2b)
+```bash
+pnpm install
+pnpm mobile:align        # lets Expo pick the exact library versions for its SDK (run once, then commit the lockfile)
+pnpm dev:mobile          # Metro for the dev build (the app must be installed first: see docs/MOBILE_SETUP.md)
+pnpm second-device       # test helper: log out your phone from "another device"
 ```
 
 ## Checks

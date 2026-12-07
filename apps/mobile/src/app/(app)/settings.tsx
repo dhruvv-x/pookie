@@ -1,0 +1,188 @@
+import { useCallback, useEffect, useState } from 'react';
+import { Alert, StyleSheet, View } from 'react-native';
+import type { DeviceInfo } from '@pookie/shared';
+import { SessionEndedError } from '../../api/errors';
+import { AppText } from '../../components/AppText';
+import { Button } from '../../components/Button';
+import { Screen } from '../../components/Screen';
+import { Skeleton } from '../../components/Skeleton';
+import { describeError } from '../../lib/errorMessages';
+import { failure, success } from '../../lib/haptics';
+import { formatLastSeen } from '../../lib/time';
+import { authService } from '../../services';
+import { useAuthStore } from '../../store/authStore';
+import { radius, spacing } from '../../theme/tokens';
+import { useTheme } from '../../theme/useTheme';
+
+export default function SettingsScreen() {
+  const { colors } = useTheme();
+  const user = useAuthStore((s) => s.user);
+  const logout = useAuthStore((s) => s.logout);
+  const logoutAll = useAuthStore((s) => s.logoutAll);
+
+  const [devices, setDevices] = useState<DeviceInfo[] | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [refreshing, setRefreshing] = useState(false);
+  const [busyId, setBusyId] = useState<string | null>(null);
+  const [busyAction, setBusyAction] = useState<'logout' | 'logoutAll' | null>(null);
+
+  const load = useCallback(async () => {
+    setError(null);
+    try {
+      setDevices(await authService.listDevices());
+    } catch (err) {
+      if (err instanceof SessionEndedError) return; // the app switches to the login screen by itself
+      setError(describeError(err));
+    }
+  }, []);
+
+  useEffect(() => {
+    void load();
+  }, [load]);
+
+  async function onRefresh() {
+    setRefreshing(true);
+    await load();
+    setRefreshing(false);
+  }
+
+  function confirmRevoke(device: DeviceInfo) {
+    Alert.alert('Log out this device?', `${device.name} will be signed out immediately.`, [
+      { text: 'Cancel', style: 'cancel' },
+      {
+        text: 'Log out',
+        style: 'destructive',
+        onPress: () => {
+          void (async () => {
+            setBusyId(device.id);
+            try {
+              await authService.revokeDevice(device.id);
+              success();
+              setDevices((list) => (list ? list.filter((d) => d.id !== device.id) : list));
+            } catch (err) {
+              if (err instanceof SessionEndedError) return;
+              failure();
+              Alert.alert('Could not log out the device', describeError(err));
+            } finally {
+              setBusyId(null);
+            }
+          })();
+        },
+      },
+    ]);
+  }
+
+  function warnIfUnconfirmed(serverConfirmed: boolean) {
+    if (serverConfirmed) return;
+    Alert.alert(
+      'Logged out on this phone only',
+      'The server could not be reached. This phone is logged out, but the session may stay active on the server. After you log in again, open Settings and log out the old device from the list.',
+    );
+  }
+
+  function confirmLogout() {
+    Alert.alert('Log out of this device?', 'Your encryption keys on this phone will be deleted.', [
+      { text: 'Cancel', style: 'cancel' },
+      {
+        text: 'Log out',
+        style: 'destructive',
+        onPress: () => {
+          void (async () => {
+            setBusyAction('logout');
+            const result = await logout();
+            warnIfUnconfirmed(result.serverConfirmed);
+          })();
+        },
+      },
+    ]);
+  }
+
+  function confirmLogoutAll() {
+    Alert.alert('Log out of ALL devices?', 'Every phone signed in to this account, including this one, will be signed out.', [
+      { text: 'Cancel', style: 'cancel' },
+      {
+        text: 'Log out all',
+        style: 'destructive',
+        onPress: () => {
+          void (async () => {
+            setBusyAction('logoutAll');
+            const result = await logoutAll();
+            warnIfUnconfirmed(result.serverConfirmed);
+          })();
+        },
+      },
+    ]);
+  }
+
+  return (
+    <Screen edges={['bottom', 'left', 'right']} refreshing={refreshing} onRefresh={() => void onRefresh()}>
+      <View style={[styles.card, { backgroundColor: colors.surface, borderColor: colors.border }]}>
+        <AppText variant="label" muted>
+          Account
+        </AppText>
+        <AppText variant="title">{user?.displayName ?? '...'}</AppText>
+        <AppText muted>{user?.email ?? ''}</AppText>
+      </View>
+
+      <AppText variant="title">Devices</AppText>
+
+      {devices === null && error === null ? (
+        <View style={styles.list}>
+          {[0, 1].map((i) => (
+            <View key={i} style={[styles.card, { backgroundColor: colors.surface, borderColor: colors.border }]}>
+              <Skeleton width="55%" height={18} />
+              <Skeleton width="35%" height={14} />
+            </View>
+          ))}
+        </View>
+      ) : null}
+
+      {error ? (
+        <View style={styles.list}>
+          <AppText danger>{error}</AppText>
+          <Button title="Try again" variant="secondary" onPress={() => void load()} />
+        </View>
+      ) : null}
+
+      {devices ? (
+        <View style={styles.list}>
+          {devices.map((d) => (
+            <View key={d.id} style={[styles.card, { backgroundColor: colors.surface, borderColor: colors.border }]}>
+              <View style={styles.row}>
+                <View style={styles.flex}>
+                  <AppText variant="label">{d.name}</AppText>
+                  <AppText variant="caption" muted>
+                    {d.platform === 'ios' ? 'iPhone' : 'Android'} · {d.current ? 'active now' : `last active ${formatLastSeen(d.lastSeenAt)}`}
+                  </AppText>
+                </View>
+                {d.current ? (
+                  <View style={[styles.badge, { backgroundColor: colors.accentSoft }]}>
+                    <AppText variant="caption" style={{ color: colors.accent }}>
+                      This device
+                    </AppText>
+                  </View>
+                ) : (
+                  <Button title="Log out" variant="danger" onPress={() => confirmRevoke(d)} loading={busyId === d.id} />
+                )}
+              </View>
+            </View>
+          ))}
+        </View>
+      ) : null}
+
+      <View style={styles.actions}>
+        <Button title="Log out this device" variant="secondary" onPress={confirmLogout} loading={busyAction === 'logout'} />
+        <Button title="Log out all devices" variant="danger" onPress={confirmLogoutAll} loading={busyAction === 'logoutAll'} />
+      </View>
+    </Screen>
+  );
+}
+
+const styles = StyleSheet.create({
+  card: { borderWidth: 1, borderRadius: radius.lg, padding: spacing.lg, gap: spacing.sm },
+  list: { gap: spacing.md },
+  row: { flexDirection: 'row', alignItems: 'center', gap: spacing.md },
+  flex: { flex: 1, gap: 2 },
+  badge: { borderRadius: radius.pill, paddingHorizontal: spacing.md, paddingVertical: spacing.xs },
+  actions: { gap: spacing.md, marginTop: spacing.lg },
+});

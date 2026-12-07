@@ -199,3 +199,41 @@ Known tradeoffs / backlog:
 - Emails are **not verified** on password sign-up (Google emails are). Until verification exists, lookup can return an
   account whose owner never proved the address; Google-wins limits the damage. Email verification and password reset are backlog.
 - Rate limits are per IP/email/user and live in Redis; there is no account lockout.
+
+## 15. Mobile session handling (Phase 2b)
+
+Where things live on the phone (all in SecureStore: Keychain on iOS, Keystore-backed storage on Android,
+`AFTER_FIRST_UNLOCK_THIS_DEVICE_ONLY` so nothing is copied to another device by a backup):
+
+| Key | Content |
+|---|---|
+| `pookie.session` | access token, refresh token, access expiry (device clock), server device id, snapshot of the user (for offline start) |
+| `pookie.device` | client device uuid, X25519 + Ed25519 **private** keys, the public keys and the identity-key signature |
+
+Rules the app follows:
+
+1. **First login creates the device identity.** X25519 (`crypto_box_keypair`) + Ed25519 (`crypto_sign_keypair`);
+   the Ed25519 key signs the RAW 32 identity-key bytes. Only the public keys and the signature are uploaded in `device`.
+   Private keys never leave SecureStore and are never logged or sent.
+2. **Refresh is single-flight.** All concurrent callers share ONE `POST /api/auth/refresh`. The new refresh token is
+   written to SecureStore BEFORE it is used. A caller that holds a stale access token does not rotate again.
+3. **A lost refresh response is not replayed.** On network errors the session is kept and the user can retry; if the
+   server had already rotated the token, the next attempt gets 401 and the session ends cleanly (login screen).
+   If the new token cannot be saved to SecureStore, the session ends (the old token is useless after rotation).
+4. **Error handling on authenticated calls:** `token_expired` -> one refresh + one retry. `session_revoked`,
+   `invalid_token`, `unauthorized` (or a second `token_expired`) -> the session is dead: tokens AND the device uuid + keys
+   are deleted and the login screen is shown. There is no refresh after `session_revoked`.
+5. **Logout (this device / all devices)** calls the server, then deletes tokens AND the device uuid + keys, so another
+   person logging in on the same phone starts with a fresh identity (no `device_id_conflict`). If the server cannot be
+   reached the phone is still wiped, and the user is told that the session may stay active on the server until it is
+   removed from another device (Settings > Devices).
+6. **`device_id_conflict`** on login/register: new uuid + new keys, retried exactly once.
+7. **Google Sign-In (Android)** sends the Google ID token (audience = the Web client id). If the verified email already
+   belongs to a password account, Google wins (section 14): the app tells the user that the password was removed and
+   other devices were signed out. On logout the Google account choice is cleared too.
+8. **Immediate effect of a remote logout:** the phone learns about it on its next authenticated call (the app also
+   asks `/api/auth/me` whenever it returns to the foreground). Realtime push of this event comes with sockets (Phase 3).
+
+Known limitations: on iOS the Keychain survives an app reinstall, so a reinstall can restore a still-valid session.
+The Android dev build allows plain `http://` to the dev server (`usesCleartextTraffic`); production builds must use HTTPS
+and turn that flag off (Phase 11).
