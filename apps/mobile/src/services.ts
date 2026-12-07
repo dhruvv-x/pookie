@@ -8,6 +8,8 @@ import { DeviceIdentityStore } from './auth/deviceIdentityStore';
 import { SessionManager } from './auth/session';
 import { getSodium } from './auth/sodium';
 import { LocalDatabase } from './db/database';
+import { AppLockController } from './lock/appLock';
+import { biometricPlatform } from './lock/biometrics';
 import { config } from './lib/config';
 import { PushService } from './push/pushService';
 import { createSecureKeyValueStore } from './lib/secureStore';
@@ -29,6 +31,7 @@ const identity = new DeviceIdentityStore(kv, getSodium);
 export const localDb = new LocalDatabase(kv);
 export const chatService = new ChatService(session, identity, api, localDb);
 export const pushService = new PushService(api);
+export const appLock = new AppLockController(kv, biometricPlatform);
 
 export const authService = new AuthService({
   http,
@@ -46,4 +49,5 @@ authService.onSignedOut(() => {
   void pushService.clearLocalNotifications();
   chatService.resetBlockedCache();
   void localDb.clearAll();
+  void appLock.reset();
 });

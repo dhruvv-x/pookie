@@ -49,6 +49,12 @@
         }
       ],
       [
+        "expo-local-authentication",
+        {
+          "faceIDPermission": "POOKIE uses Face ID only to unlock the app when app lock is on."
+        }
+      ],
+      [
         "expo-notifications",
         {
           "defaultChannel": "messages"

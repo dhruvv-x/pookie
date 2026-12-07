@@ -233,7 +233,7 @@ edits, deletes, replies/quotes, forwards, stars, file names, mime types, caption
    public key. Mitigation: safety numbers / QR verification and key-change warnings.
 4. **No history transfer** to a new device.
 5. **Metadata is visible** (section 12). Sealed sender and padding are out of scope.
-6. Local DB is encrypted at rest (SQLCipher) but unlocked while the app runs.
+6. Local DB is encrypted at rest (SQLCipher) but unlocked while the app runs. The optional app lock (section 22) only gates the screen; it does not re-encrypt the database.
 
 ## 14. Authentication and sessions (Phase 2a)
 
@@ -630,3 +630,47 @@ The server never learns anything about messages the reporter did not attach.
 
 **Known limitations.** Presence (`presence:update`, last seen) is not yet hidden from a blocked user. The server cannot
 tell a blocked ack from a delivered one, by design, so the blocked person is never informed.
+
+## 22. App lock (Phase 10c)
+
+An optional lock that asks for biometrics (or the phone's screen lock) before the app shows chats. It is a LOCAL
+feature: nothing about it is sent to the server, the peer or a push.
+
+**Setting (local only).** Stored in SecureStore under `pookie.applock.v1` as JSON `{ enabled, timeoutSec }`. Default:
+`enabled = false`, `timeoutSec = 60`. `timeoutSec` is one of `0` (immediately), `60`, `300`. A missing, malformed or
+out-of-range value is read as the default (lock OFF is never silently turned into a crash, and an unknown timeout falls
+back to 60). The flag is removed when the user signs out (a new account on the same phone starts with the lock off).
+
+**Authentication.** `expo-local-authentication`. Face / fingerprint is tried first and the OS lets the user fall back to
+the device PIN / pattern / passcode. POOKIE never sees or stores a biometric or a passcode.
+- **Turn on:** only if the phone has hardware AND an enrolled biometric or screen lock, and only after one successful
+  authentication (proves the user can unlock before the app starts demanding it).
+- **Turn off / change the timeout:** turning off needs a successful authentication; changing the timeout does not.
+
+**When the app locks.** (the lock is evaluated only while it is enabled)
+1. Cold start of the signed-in app: locked.
+2. The app goes to the background and comes back after at least `timeoutSec` seconds: locked. The clock starts at the
+   first `background` event (iOS `inactive` alone, for example a permission dialog or Control Center, never starts it).
+3. A system prompt that POOKIE itself caused (the unlock prompt) is ignored, so the prompt cannot lock the app again.
+
+**What is shown.** While `inactive` or `background`, and while locked, a full-screen cover hides the chats (so the app
+switcher snapshot is blank). A locked app shows "POOKIE is locked" with **Unlock** (the prompt opens by itself once per
+lock) and **Log out**. Nothing from the chat list or a chat is rendered visibly until authentication succeeds.
+
+**Lock-out escape.** If the biometric / screen lock was removed from the phone after the lock was enabled, the system
+prompt can never succeed. **Log out** on the lock screen signs out and wipes this device (keys and local database, same as
+Settings > Log out). History on this device is lost; the account and other devices are unaffected.
+
+**What it does NOT do (limits).**
+1. It is a screen gate, not encryption. The SQLCipher key stays in SecureStore with `AFTER_FIRST_UNLOCK_THIS_DEVICE_ONLY`
+   (section 15); someone who already has a rooted/jailbroken, unlocked phone can read it. Binding the key itself to a
+   biometric (`requireAuthentication`) is a later hardening step.
+2. The socket keeps running and messages keep syncing and being stored while the app is locked; generic notifications
+   (section 17) are unchanged.
+3. Pickers and permission dialogs that move POOKIE to the background (photo, document, contact pickers on Android) count
+   as leaving the app, so with a short timeout the lock can appear when returning from them. The default of 60 seconds
+   avoids this in normal use.
+4. Android screenshots are not blocked in this phase.
+5. Prekey hardening (section 13.1) is NOT part of Phase 10c: it changes the message protocol and is not specified yet.
+
+**What the server learns.** Nothing.

@@ -1,4 +1,7 @@
 import { Switch } from 'react-native';
+import { LOCK_TIMEOUTS, type LockTimeout } from '../../lock/appLock';
+import { useAppLock } from '../../lock/useAppLock';
+import { appLock } from '../../services';
 import { chatService, type PrivacySettings } from '../../services';
 import { useCallback, useEffect, useState } from 'react';
 import { useRouter } from 'expo-router';
@@ -29,6 +32,8 @@ export default function SettingsScreen() {
   const [refreshing, setRefreshing] = useState(false);
   const [busyId, setBusyId] = useState<string | null>(null);
   const [privacy, setPrivacy] = useState<PrivacySettings | null>(null);
+  const lock = useAppLock(appLock);
+  const [lockBusy, setLockBusy] = useState(false);
   const [busyAction, setBusyAction] = useState<'logout' | 'logoutAll' | null>(null);
 
   const load = useCallback(async () => {
@@ -51,6 +56,33 @@ export default function SettingsScreen() {
     setRefreshing(true);
     await load();
     setRefreshing(false);
+  }
+
+  async function toggleLock(next: boolean) {
+    if (lockBusy) return;
+    setLockBusy(true);
+    try {
+      if (next) {
+        const res = await appLock.enable();
+        if (res.ok) success();
+        else if (res.reason === 'no_hardware') Alert.alert('App lock unavailable', 'This phone has no fingerprint, face or screen-lock hardware.');
+        else if (res.reason === 'not_enrolled') Alert.alert('Set up a screen lock first', 'Add a fingerprint, face or PIN in your phone settings, then turn app lock on.');
+        else failure();
+      } else if (!(await appLock.disable())) {
+        failure();
+      }
+    } finally {
+      setLockBusy(false);
+    }
+  }
+
+  function cycleLockTimeout() {
+    const next = LOCK_TIMEOUTS[(LOCK_TIMEOUTS.indexOf(lock.timeoutSec) + 1) % LOCK_TIMEOUTS.length] as LockTimeout;
+    void appLock.setTimeout(next);
+  }
+
+  function timeoutLabel(sec: LockTimeout) {
+    return sec === 0 ? 'Immediately' : sec === 60 ? 'After 1 minute' : 'After 5 minutes';
   }
 
   function confirmRevoke(device: DeviceInfo) {
@@ -156,6 +188,20 @@ export default function SettingsScreen() {
           </View>
         </View>
       ) : null}
+
+      <View style={{ backgroundColor: colors.surface, borderColor: colors.border, borderWidth: 1, borderRadius: radius.md, padding: spacing.md, gap: spacing.sm, marginBottom: spacing.md }}>
+        <AppText variant="title">Security</AppText>
+        <View style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center' }}>
+          <AppText>App lock (biometrics)</AppText>
+          <Switch value={lock.enabled} disabled={!lock.loaded || lockBusy} onValueChange={(v) => void toggleLock(v)} />
+        </View>
+        {lock.enabled ? (
+          <View style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center' }}>
+            <AppText>Lock: {timeoutLabel(lock.timeoutSec)}</AppText>
+            <Button title="Change" variant="secondary" onPress={cycleLockTimeout} />
+          </View>
+        ) : null}
+      </View>
 
       <AppText variant="title">Blocked contacts</AppText>
       <Button title="Manage blocked contacts" variant="secondary" onPress={() => router.push('/blocked')} />
