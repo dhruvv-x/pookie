@@ -43,6 +43,12 @@
         }
       ],
       [
+        "expo-camera",
+        {
+          "cameraPermission": "POOKIE uses the camera only to scan a contact's safety-number QR code."
+        }
+      ],
+      [
         "expo-notifications",
         {
           "defaultChannel": "messages"

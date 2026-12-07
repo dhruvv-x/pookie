@@ -180,6 +180,22 @@ A peer with no active device at all never overwrites the stored set.
 user's active devices, the same fields as contact lookup: `{ devices: [{ id, deviceId, platform, identityKey, signingKey,
 identityKeySignature }] }`. `404` for an unknown id. It is also how a client gets its OWN device keys.
 
+**Screens (Phase 10a2).** The chat header of a 1:1 chat has a "Verify" button that opens the verify screen for the peer.
+The screen fetches `GET /api/users/:id/devices` for BOTH people (own id included), records the peer key set (see
+above), computes the safety number locally (SHA-512 over the native libsodium `crypto_hash`) and shows it as 12 groups of 5
+digits plus a QR code of `pookie-sn1:<60 digits>`. The QR is drawn on the device by a pure JavaScript encoder; nothing is
+sent anywhere to make it.
+- **Scan:** `expo-camera` reads QR codes only. A payload that is not `pookie-sn1:` + 60 digits is rejected. A payload equal
+  to the own number stores `verifiedNumber` (green "Verified"); a different one shows "Does not match" and stores
+  nothing. Camera frames are never saved or sent; the camera permission is asked only when the user taps Scan.
+- **Manual:** "Mark as verified" (after comparing the digits in person or over another channel) stores the current
+  number; "Remove verification" clears it.
+- **Banner:** the chat shows "Safety number changed" while `peer_keys.acknowledged = 0`. Opening the verify screen or
+  tapping Dismiss acknowledges it (a dismissed change is NOT a verification). The chat refreshes the peer key set when it
+  opens, so a change is noticed even before the next message is sent.
+- A chat is shown as verified only while the CURRENT number equals `verifiedNumber`; if it differs (keys changed since)
+  the verify screen says so and offers to verify again.
+
 Limits: trust on first use means a server that lies at first contact is only caught when the two people compare
 numbers. Verification covers the keys at the time of the comparison.
 

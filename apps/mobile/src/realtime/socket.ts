@@ -49,6 +49,7 @@ import {
   type EncryptedMediaDescriptor,
 } from '../media/mediaCrypto';
 import { shouldNotify } from '../push/policy';
+import { computeNumber, deriveSafetyView, keySetOf, showKeyChangeBanner, type SafetyView } from '../chat/peerSafety';
 
 type TypedSocket = Socket<ServerToClientEvents, ClientToServerEvents>;
 
@@ -1369,6 +1370,64 @@ appActive: AppState.currentState === 'active',
     return conversationId;
   }
 
+  // ---------------------------------------------------------------- Phase 10: safety numbers
+
+  /** Records the peer's key set (PROTOCOL.md section 11). Never throws: a send must not fail because of this. */
+  private async observePeerDevices(peerUserId: string, devices: Array<{ identityKey: string }>): Promise<void> {
+    try {
+      const result = await this.db.observePeerKeys(peerUserId, keySetOf(devices), new Date().toISOString());
+      if (result === 'changed') this.notify();
+    } catch {
+      // ignore
+    }
+  }
+
+  /** Chat opened: refresh the peer's key set so a key change is noticed before the next message. */
+  async refreshPeerKeys(peerUserId: string): Promise<boolean> {
+    const res = await this.api.request<{ devices: Array<{ identityKey: string }> }>(
+      'GET',
+      `/api/users/${encodeURIComponent(peerUserId)}/devices`,
+    );
+    await this.observePeerDevices(peerUserId, res.devices);
+    return showKeyChangeBanner(await this.db.getPeerKeys(peerUserId));
+  }
+
+  async hasKeyChangeBanner(peerUserId: string): Promise<boolean> {
+    return showKeyChangeBanner(await this.db.getPeerKeys(peerUserId));
+  }
+
+  /** Verify screen: fetches both key sets, records the peer's, computes the 60-digit number and acknowledges a change. */
+  async loadSafetyView(peerUserId: string): Promise<SafetyView> {
+    const stored = await this.session.get();
+    if (!stored) throw new Error('Not signed in');
+    const [mine, theirs] = await Promise.all([
+      this.api.request<{ devices: Array<{ identityKey: string }> }>('GET', `/api/users/${encodeURIComponent(stored.user.id)}/devices`),
+      this.api.request<{ devices: Array<{ identityKey: string }> }>('GET', `/api/users/${encodeURIComponent(peerUserId)}/devices`),
+    ]);
+    if (theirs.devices.length === 0) throw new Error('recipient_no_devices');
+    await this.observePeerDevices(peerUserId, theirs.devices);
+    await this.db.acknowledgePeerKeyChange(peerUserId);
+    const sodium = (await getSodium()) as unknown as { crypto_hash(d: Uint8Array): Uint8Array };
+    const number = computeNumber(
+      (d) => sodium.crypto_hash(d),
+      { userId: stored.user.id, devices: mine.devices },
+      { userId: peerUserId, devices: theirs.devices },
+    );
+    this.notify();
+    return deriveSafetyView(await this.db.getPeerKeys(peerUserId), number);
+  }
+
+  /** Stores (or with `null` removes) the confirmed number. */
+  async setPeerVerified(peerUserId: string, number: string | null): Promise<void> {
+    await this.db.setPeerVerified(peerUserId, number, new Date().toISOString());
+    this.notify();
+  }
+
+  async dismissKeyChange(peerUserId: string): Promise<void> {
+    await this.db.acknowledgePeerKeyChange(peerUserId);
+    this.notify();
+  }
+
   async sendDirectText(params: {
     conversationId: string;
     peerUserId: string;
@@ -1510,12 +1569,14 @@ appActive: AppState.currentState === 'active',
     if (params.peerEmail) {
       const lookup = await this.lookupUserByEmail(params.peerEmail);
       targets.push(...lookup.devices);
+      await this.observePeerDevices(params.peerUserId, lookup.devices);
     } else {
       const peerDevices = await this.api.request<{ devices: TargetDevice[] }>(
         'GET',
         `/api/users/${encodeURIComponent(params.peerUserId)}/devices`,
       );
       targets.push(...peerDevices.devices);
+      await this.observePeerDevices(params.peerUserId, peerDevices.devices);
     }
 
     const myDevices = await this.api.request<{ devices: Array<DeviceInfo & Partial<TargetDevice>> }>(

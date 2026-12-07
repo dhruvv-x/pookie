@@ -67,6 +67,7 @@ export default function ChatScreen() {
   const [draft, setDraft] = useState("");
   const [subtitle, setSubtitle] = useState<string>("");
   const [sendError, setSendError] = useState<string | null>(null);
+  const [keyChanged, setKeyChanged] = useState(false);
   const [nearBottom, setNearBottom] = useState(true);
   const [unseenBelow, setUnseenBelow] = useState(0);
   const [recording, setRecording] = useState(false);
@@ -134,6 +135,21 @@ export default function ChatScreen() {
     });
     setHasOlder(msgs.length >= PAGE_SIZE);
   }, [conversationId, computeSubtitle]);
+
+  // Phase 10: notice a changed peer key as soon as the chat opens (1:1 only), and keep the banner in sync.
+  const peerUserIdForKeys = !isGroupChat ? conv?.peerUserId : undefined;
+  useEffect(() => {
+    if (!peerUserIdForKeys) return;
+    let alive = true;
+    void chatService.refreshPeerKeys(peerUserIdForKeys).then((v) => alive && setKeyChanged(v)).catch(() => undefined);
+    const unsub = chatService.subscribe(() => {
+      void chatService.hasKeyChangeBanner(peerUserIdForKeys).then((v) => alive && setKeyChanged(v));
+    });
+    return () => {
+      alive = false;
+      unsub();
+    };
+  }, [peerUserIdForKeys]);
 
   useEffect(() => {
     chatService.setActiveConversation(conversationId);
@@ -526,7 +542,7 @@ export default function ChatScreen() {
               ) : null}
             </View>
           ),
-          headerRight: () => (<View style={{ flexDirection: 'row', alignItems: 'center', gap: 12 }}><Pressable onPress={() => (searchOpen ? closeSearch() : setSearchOpen(true))} hitSlop={10} accessibilityLabel="Search in chat"><AppText style={{ fontSize: 18 }}>{"\u{1F50D}"}</AppText></Pressable>{isGroupChat ? (<Pressable onPress={() => router.push('/group/' + encodeURIComponent(groupId))} hitSlop={10}><AppText variant='caption' style={{ fontWeight: '700' }}>Info</AppText></Pressable>) : null}
+          headerRight: () => (<View style={{ flexDirection: 'row', alignItems: 'center', gap: 12 }}>{!isGroupChat && conv ? (<Pressable onPress={() => router.push('/verify/' + encodeURIComponent(conv.peerUserId))} hitSlop={10} accessibilityLabel="Verify safety number"><AppText style={{ fontSize: 18 }}>{"\u{1F512}"}</AppText></Pressable>) : null}<Pressable onPress={() => (searchOpen ? closeSearch() : setSearchOpen(true))} hitSlop={10} accessibilityLabel="Search in chat"><AppText style={{ fontSize: 18 }}>{"\u{1F50D}"}</AppText></Pressable>{isGroupChat ? (<Pressable onPress={() => router.push('/group/' + encodeURIComponent(groupId))} hitSlop={10}><AppText variant='caption' style={{ fontWeight: '700' }}>Info</AppText></Pressable>) : null}
             <Pressable onPress={handleTimerMenu} hitSlop={10} accessibilityLabel="Disappearing messages">
               <AppText style={{ fontSize: 20 }}>{conv && conv.disappearSeconds > 0 ? "\u23F3" : "\u23F1\uFE0F"}</AppText>
             </Pressable></View>
@@ -637,6 +653,23 @@ export default function ChatScreen() {
         </Pressable>
       ) : null}
 
+      {keyChanged && conv && !isGroupChat ? (
+        <View style={[styles.banner, { backgroundColor: colors.surface, borderTopColor: colors.border }]}>
+          <Pressable style={styles.bannerText} onPress={() => router.push('/verify/' + encodeURIComponent(conv.peerUserId))}>
+            <AppText variant="caption" danger style={{ fontWeight: '700' }}>
+              Safety number changed
+            </AppText>
+            <AppText variant="caption" muted>
+              {conv.peerName}&apos;s security keys changed (for example a new phone). Tap to verify.
+            </AppText>
+          </Pressable>
+          <Pressable hitSlop={10} onPress={() => void chatService.dismissKeyChange(conv.peerUserId)} accessibilityLabel="Dismiss">
+            <AppText variant="caption" style={{ fontWeight: '700' }}>
+              Dismiss
+            </AppText>
+          </Pressable>
+        </View>
+      ) : null}
       {sendError ? (
         <AppText variant="caption" danger style={styles.errorText}>
           {sendError}

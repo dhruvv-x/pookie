@@ -40,6 +40,7 @@ export default function AppLayout() {
       <Stack.Screen name="index" options={{ headerShown: false }} />
       <Stack.Screen name="settings" options={{ title: 'Settings' }} />
       <Stack.Screen name="starred" options={{ title: 'Starred messages' }} />
+      <Stack.Screen name="verify/[id]" options={{ title: 'Verify safety number' }} />
     </Stack>
   );
 }
