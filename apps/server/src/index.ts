@@ -1,5 +1,7 @@
 import http from 'node:http';
 import { createApp } from './app';
+import { initSockets } from './realtime/sockets';
+import { buildDeps, buildRealtimeDeps } from './services/container';
 import { connectDB, disconnectDB } from './config/db';
 import { getEnv } from './config/env';
 import { logger } from './config/logger';
@@ -14,14 +16,16 @@ async function start(): Promise<void> {
   await getRedis().ping();
   logger.info('redis connected');
 
-  const app = createApp();
+  const deps = buildDeps();
+  const app = createApp(deps);
   const server = http.createServer(app);
-  // Phase 3: initSockets(server) (Socket.IO + Redis adapter)
+  const io = initSockets(server, buildRealtimeDeps(deps));
 
   server.listen(env.PORT, () => logger.info(`pookie server listening on :${env.PORT}`));
 
   const shutdown = (signal: string) => {
     logger.info({ signal }, 'shutting down');
+    void io.close(); // closes sockets and the http server
     server.close(async () => {
       await Promise.allSettled([disconnectDB(), disconnectRedis()]);
       process.exit(0);

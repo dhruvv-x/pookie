@@ -17,3 +17,5 @@ apps/mobile/ios/
 *.aab
 *.keystore
 *.jks
+
+.uploads

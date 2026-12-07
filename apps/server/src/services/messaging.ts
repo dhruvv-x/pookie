@@ -1,0 +1,156 @@
+import { randomUUID } from 'node:crypto';
+import type { z } from 'zod';
+import {
+  ackDeliveredSchema,
+  directConversationId,
+  markReadSchema,
+  sendDirectMessageSchema,
+  syncRequestSchema,
+  typingSchema,
+} from '@pookie/shared';
+import type { WireMessage } from '@pookie/shared';
+import type { Notifier } from '../realtime/notifier';
+import type { DeviceStore, MessageStore, StatusChange, UserStore } from '../stores/types';
+import { AppError, badRequest } from '../utils/errors';
+import type { AuthContext } from './authn';
+
+export interface MessagingDeps {
+  messages: MessageStore;
+  devices: DeviceStore;
+  users: UserStore;
+  notifier: Notifier;
+  retentionDays: number;
+  now?: () => Date;
+}
+
+const clock = (d: MessagingDeps): Date => (d.now ? d.now() : new Date());
+/** All envelopes of one message together (the socket buffer limit is the hard cap, this is the clear error). */
+const MAX_TOTAL_CIPHERTEXT = 3_500_000;
+
+function parse<S extends z.ZodType>(schema: S, raw: unknown): z.output<S> {
+  const r = schema.safeParse(raw);
+  if (!r.success) throw badRequest('Invalid payload');
+  return r.data;
+}
+
+export interface SendResult {
+  messageId: string;
+  /** seq of the copy in the SENDER's own inbox; 0 when the sender has no other device (no own copy). */
+  seq: number;
+}
+
+/**
+ * 1:1 send. The sender encrypted one envelope per target device (all active devices of the recipient
+ * plus all OTHER active devices of the sender). The server only checks that the envelope set is exactly
+ * that set, then fans out one inbox entry per receiving user. Idempotent on (sender, clientId).
+ */
+export async function sendDirect(deps: MessagingDeps, ctx: AuthContext, raw: unknown): Promise<SendResult> {
+  const msg = parse(sendDirectMessageSchema, raw);
+  if (msg.to === ctx.userId) throw badRequest('Cannot message yourself');
+
+  const total = msg.envelopes.reduce((n, e) => n + e.ciphertext.length, 0);
+  if (total > MAX_TOTAL_CIPHERTEXT) throw new AppError(413, 'Message too large', 'too_large');
+
+  const sender = await deps.devices.findActiveById(ctx.deviceDbId);
+  if (!sender || sender.userId !== ctx.userId) throw new AppError(401, 'Session ended', 'session_revoked');
+
+  const recipient = await deps.users.findById(msg.to);
+  if (!recipient) throw new AppError(404, 'Recipient not found', 'recipient_not_found');
+
+  const [recipientDevices, senderDevices] = await Promise.all([
+    deps.devices.listActive(msg.to),
+    deps.devices.listActive(ctx.userId),
+  ]);
+  const toRecipient = new Set(recipientDevices.map((d) => d.deviceId));
+  const toOwn = new Set(senderDevices.filter((d) => d.deviceId !== sender.deviceId).map((d) => d.deviceId));
+  if (toRecipient.size === 0) throw new AppError(409, 'Recipient has no active device', 'recipient_no_devices');
+
+  // Envelope set must be EXACTLY the current device set: no duplicates, no unknown, none missing.
+  const seen = new Set<string>();
+  for (const e of msg.envelopes) {
+    if (seen.has(e.deviceId)) throw badRequest('Duplicate envelope');
+    seen.add(e.deviceId);
+    if (!toRecipient.has(e.deviceId) && !toOwn.has(e.deviceId)) {
+      throw new AppError(409, 'Unknown or revoked device', 'device_set_changed');
+    }
+  }
+  for (const id of [...toRecipient, ...toOwn]) {
+    if (!seen.has(id)) throw new AppError(409, 'A device has no envelope', 'device_set_changed');
+  }
+
+  // Blocked: the sender must not be able to tell, so it looks like a normal send.
+  if (await deps.messages.isBlocked(msg.to, ctx.userId)) {
+    return { messageId: randomUUID(), seq: 0 };
+  }
+
+  const now = clock(deps);
+  const retentionMs = deps.retentionDays * 86_400_000;
+  const ttlMs = msg.expiresInSeconds ? Math.min(retentionMs, msg.expiresInSeconds * 1000) : retentionMs;
+  const expiresAt = new Date(now.getTime() + ttlMs);
+  const conversationId = directConversationId(ctx.userId, msg.to);
+  const base = {
+    sender: ctx.userId,
+    senderDevice: sender.deviceId,
+    conversationId,
+    class: msg.class,
+    clientId: msg.clientId,
+    expiresAt,
+  };
+
+  // Recipient copy first; its messageId wins on a retry so every copy keeps one logical id.
+  const theirs = await deps.messages.addCopy({
+    ...base,
+    owner: msg.to,
+    messageId: randomUUID(),
+    envelopes: msg.envelopes.filter((e) => toRecipient.has(e.deviceId)),
+  });
+  const messageId = theirs.message.messageId;
+
+  let mine: { message: WireMessage; created: boolean } | undefined;
+  const ownEnvelopes = msg.envelopes.filter((e) => toOwn.has(e.deviceId));
+  if (ownEnvelopes.length > 0) {
+    mine = await deps.messages.addCopy({ ...base, owner: ctx.userId, messageId, envelopes: ownEnvelopes });
+  }
+
+  // Push live only what was newly stored; a retried send must not notify twice.
+  if (theirs.created) deps.notifier.newMessage(msg.to, theirs.message);
+  if (mine?.created) deps.notifier.newMessage(ctx.userId, mine.message, ctx.deviceDbId);
+
+  return { messageId, seq: mine?.message.seq ?? 0 };
+}
+
+export async function syncMessages(
+  deps: MessagingDeps,
+  ctx: AuthContext,
+  raw: unknown,
+): Promise<{ messages: WireMessage[]; hasMore: boolean }> {
+  const { afterSeq, limit } = parse(syncRequestSchema, raw);
+  const rows = await deps.messages.listAfter(ctx.userId, afterSeq, limit + 1);
+  return { messages: rows.slice(0, limit), hasMore: rows.length > limit };
+}
+
+function tellSenders(deps: MessagingDeps, by: string, changes: StatusChange[]): void {
+  for (const c of changes) {
+    deps.notifier.status(c.sender, { messageId: c.messageId, clientId: c.clientId, status: c.status, by });
+  }
+}
+
+/** A device confirms it durably stored these inbox entries. */
+export async function ackDelivered(deps: MessagingDeps, ctx: AuthContext, raw: unknown): Promise<void> {
+  const { seqs } = parse(ackDeliveredSchema, raw);
+  tellSenders(deps, ctx.userId, await deps.messages.markDelivered(ctx.userId, seqs, clock(deps)));
+}
+
+/** The user read a conversation up to `upToSeq`. (Privacy toggle for read receipts: Phase 4.) */
+export async function markRead(deps: MessagingDeps, ctx: AuthContext, raw: unknown): Promise<void> {
+  const { conversationId, upToSeq } = parse(markReadSchema, raw);
+  tellSenders(deps, ctx.userId, await deps.messages.markRead(ctx.userId, conversationId, upToSeq, clock(deps)));
+}
+
+/** Ephemeral: never stored. Dropped silently when the recipient blocked the sender. */
+export async function sendTyping(deps: MessagingDeps, ctx: AuthContext, raw: unknown): Promise<void> {
+  const { to, isTyping } = parse(typingSchema, raw);
+  if (to === ctx.userId) return;
+  if (await deps.messages.isBlocked(to, ctx.userId)) return;
+  deps.notifier.typing(to, { from: ctx.userId, isTyping });
+}

@@ -1,42 +1,46 @@
 {
-  "expo": {
-    "name": "Pookie",
-    "slug": "pookie",
-    "scheme": "pookie",
-    "version": "0.1.0",
-    "orientation": "portrait",
-    "userInterfaceStyle": "automatic",
-    "newArchEnabled": true,
-    "android": {
-      "package": "com.dhruv.pookie"
-    },
-    "ios": {
-      "bundleIdentifier": "com.dhruv.pookie",
-      "supportsTablet": false
-    },
-    "plugins": [
-      "expo-router",
-      [
-        "expo-build-properties",
-        {
-          "android": {
-            "usesCleartextTraffic": true
-          }
-        }
-      ],
-      [
-        "@react-native-google-signin/google-signin",
-        {
-          "iosUrlScheme": "com.googleusercontent.apps.427167466897-r9rggomqoppggktk5hik88c7mhf9bdlj"
-        }
-      ]
-    ],
-    "extra": {
-      "router": {},
-      "eas": {
-        "projectId": "d957035c-878c-4dd7-a47c-223283f5ce29"
-      }
-    },
-    "owner": "dhruvv-x"
-  }
+    "expo":  {
+                 "name":  "Pookie",
+                 "slug":  "pookie",
+                 "scheme":  "pookie",
+                 "version":  "0.1.0",
+                 "orientation":  "portrait",
+                 "userInterfaceStyle":  "automatic",
+                 "newArchEnabled":  true,
+                 "android":  {
+                                 "package":  "com.dhruv.pookie"
+                             },
+                 "ios":  {
+                             "bundleIdentifier":  "com.dhruv.pookie",
+                             "supportsTablet":  false
+                         },
+                 "plugins":  [
+                                 "expo-router",
+                                 "expo-build-properties",
+                                 {
+                                     "android":  {
+                                                     "usesCleartextTraffic":  true
+                                                 }
+                                 },
+                                 "@react-native-google-signin/google-signin",
+                                 {
+                                     "iosUrlScheme":  "com.googleusercontent.apps.427167466897-r9rggomqoppggktk5hik88c7mhf9bdlj"
+                                 },
+                                 [
+                                     "expo-sqlite",
+                                     {
+                                         "useSQLCipher":  true
+                                     }
+                                 ]
+                             ],
+                 "extra":  {
+                               "router":  {
+
+                                          },
+                               "eas":  {
+                                           "projectId":  "d957035c-878c-4dd7-a47c-223283f5ce29"
+                                       }
+                           },
+                 "owner":  "dhruvv-x"
+             }
 }

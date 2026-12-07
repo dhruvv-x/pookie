@@ -1,13 +1,17 @@
 import { Types } from 'mongoose';
-import { Device, RefreshToken, User } from '../models';
+import { Block, Device, Message, RefreshToken, User, nextInboxSeq } from '../models';
 import { AppError } from '../utils/errors';
+import type { WireMessage } from '@pookie/shared';
 import type {
   DeviceFields,
   DeviceRecord,
   DeviceStore,
+  MessageStore,
+  NewCopy,
   NewUser,
   RefreshRecord,
   RefreshStore,
+  StatusChange,
   UserRecord,
   UserStore,
 } from './types';
@@ -238,6 +242,131 @@ export function createMongoRefreshStore(): RefreshStore {
     },
     async revokeUser(userId, now) {
       await RefreshToken.updateMany({ user: oid(userId), revokedAt: null }, { $set: { revokedAt: now } });
+    },
+  };
+}
+
+// ---------------- messages ----------------
+interface MessageLean {
+  _id: Types.ObjectId;
+  owner: Types.ObjectId;
+  seq: number;
+  messageId: string;
+  sender: Types.ObjectId;
+  senderDevice: string;
+  conversationId: string;
+  kind: 'direct' | 'group';
+  class: WireMessage['class'];
+  clientId: string;
+  envelopes?: WireMessage['envelopes'];
+  groupPayload?: WireMessage['groupPayload'];
+  status: WireMessage['status'];
+  createdAt: Date;
+  expiresAt?: Date;
+}
+
+function toWire(m: MessageLean): WireMessage {
+  const wire: WireMessage = {
+    seq: m.seq,
+    messageId: m.messageId,
+    sender: m.sender.toHexString(),
+    senderDevice: m.senderDevice,
+    conversationId: m.conversationId,
+    kind: m.kind,
+    class: m.class,
+    clientId: m.clientId,
+    status: m.status,
+    createdAt: m.createdAt.toISOString(),
+  };
+  if (m.envelopes) {
+    wire.envelopes = m.envelopes.map((e) => ({
+      deviceId: e.deviceId,
+      ephemeralPublicKey: e.ephemeralPublicKey,
+      nonce: e.nonce,
+      ciphertext: e.ciphertext,
+    }));
+  }
+  if (m.groupPayload) wire.groupPayload = m.groupPayload;
+  if (m.expiresAt) wire.expiresAt = m.expiresAt.toISOString();
+  return wire;
+}
+
+export function createMongoMessageStore(): MessageStore {
+  const changes = (docs: MessageLean[], status: StatusChange['status']): StatusChange[] =>
+    docs.map((d) => ({ sender: d.sender.toHexString(), messageId: d.messageId, clientId: d.clientId, status }));
+
+  return {
+    async addCopy(copy: NewCopy) {
+      const key = { owner: oid(copy.owner), sender: oid(copy.sender), clientId: copy.clientId };
+      const existing = await Message.findOne(key).lean<MessageLean>();
+      if (existing) return { message: toWire(existing), created: false };
+
+      const seq = await nextInboxSeq(copy.owner);
+      try {
+        const doc = await Message.create({
+          ...key,
+          seq,
+          messageId: copy.messageId,
+          senderDevice: copy.senderDevice,
+          conversationId: copy.conversationId,
+          kind: 'direct',
+          class: copy.class,
+          envelopes: copy.envelopes,
+          ...(copy.expiresAt ? { expiresAt: copy.expiresAt } : {}),
+        });
+        return { message: toWire(doc.toObject() as unknown as MessageLean), created: true };
+      } catch (err) {
+        if (!isDuplicateKey(err)) throw err;
+        // two retries of the same clientId raced: the other one won
+        const winner = await Message.findOne(key).lean<MessageLean>();
+        if (!winner) throw err;
+        return { message: toWire(winner), created: false };
+      }
+    },
+
+    async listAfter(owner, afterSeq, limit) {
+      const docs = await Message.find({ owner: oid(owner), seq: { $gt: afterSeq } })
+        .sort({ seq: 1 })
+        .limit(limit)
+        .lean<MessageLean[]>();
+      return docs.map(toWire);
+    },
+
+    async markDelivered(owner, seqs, now) {
+      const filter = { owner: oid(owner), seq: { $in: seqs }, sender: { $ne: oid(owner) }, status: 'sent' };
+      const docs = await Message.find(filter).lean<MessageLean[]>();
+      if (docs.length === 0) return [];
+      await Message.updateMany(
+        { _id: { $in: docs.map((d) => d._id) }, status: 'sent' },
+        { $set: { status: 'delivered', deliveredAt: now } },
+      );
+      return changes(docs, 'delivered');
+    },
+
+    async markRead(owner, conversationId, upToSeq, now) {
+      const filter = {
+        owner: oid(owner),
+        conversationId,
+        seq: { $lte: upToSeq },
+        sender: { $ne: oid(owner) },
+        status: { $in: ['sent', 'delivered'] },
+      };
+      const docs = await Message.find(filter).limit(500).lean<MessageLean[]>();
+      if (docs.length === 0) return [];
+      await Message.updateMany(
+        { _id: { $in: docs.map((d) => d._id) } },
+        { $set: { status: 'read', readAt: now } },
+      );
+      // a message read before it was acked as delivered still counts as delivered
+      await Message.updateMany(
+        { _id: { $in: docs.map((d) => d._id) }, deliveredAt: { $exists: false } },
+        { $set: { deliveredAt: now } },
+      );
+      return changes(docs, 'read');
+    },
+
+    async isBlocked(blocker, blocked) {
+      return (await Block.exists({ blocker: oid(blocker), blocked: oid(blocked) })) !== null;
     },
   };
 }

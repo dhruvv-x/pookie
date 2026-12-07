@@ -17,11 +17,11 @@ export class ApiClient {
     this.session = session;
   }
 
-  async request<T>(method: 'GET' | 'POST' | 'DELETE', path: string, body?: unknown): Promise<T> {
+  async request<T>(method: 'GET' | 'POST' | 'PATCH' | 'DELETE', path: string, body?: unknown): Promise<T> {
     let token = await this.session.getFreshAccessToken();
     for (let attempt = 0; ; attempt++) {
       try {
-        const req: { method: 'GET' | 'POST' | 'DELETE'; path: string; token: string; body?: unknown } = {
+        const req: { method: 'GET' | 'POST' | 'PATCH' | 'DELETE'; path: string; token: string; body?: unknown } = {
           method,
           path,
           token,

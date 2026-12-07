@@ -1,3 +1,4 @@
+import { createPrivacyRouter } from './routes/privacy';
 import cors from 'cors';
 import express from 'express';
 import type { Express } from 'express';
@@ -64,6 +65,7 @@ export function createApp(deps: AuthDeps = buildDeps()): Express {
   app.use('/api/auth', createAuthRouter(deps));
   app.use('/api/devices', createDevicesRouter(deps));
   app.use('/api/users', createUsersRouter(deps));
+  app.use('/api/users', createPrivacyRouter(deps));
 
   app.use(notFoundHandler);
   app.use(errorHandler);

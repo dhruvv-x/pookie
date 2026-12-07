@@ -1,10 +1,16 @@
-import type { AuthResponse, DeviceInfo, Platform, PublicUser, RegisterDevice } from '@pookie/shared';
-import type { ApiClient } from '../api/client';
-import { ApiError, SessionEndedError } from '../api/errors';
-import type { HttpFn } from '../api/http';
-import { toRegisterDevice } from './deviceCrypto';
-import type { DeviceIdentityStore } from './deviceIdentityStore';
-import type { SessionManager } from './session';
+import type {
+  AuthResponse,
+  DeviceInfo,
+  Platform,
+  PublicUser,
+  RegisterDevice,
+} from "@pookie/shared";
+import type { ApiClient } from "../api/client";
+import { ApiError, SessionEndedError } from "../api/errors";
+import type { HttpFn } from "../api/http";
+import { toRegisterDevice } from "./deviceCrypto";
+import type { DeviceIdentityStore } from "./deviceIdentityStore";
+import type { SessionManager } from "./session";
 
 export interface AuthServiceDeps {
   http: HttpFn;
@@ -51,12 +57,18 @@ export class AuthService {
     for (const fn of [...this.signedOutListeners]) fn();
   }
 
-  private async withDevice(call: (device: RegisterDevice) => Promise<AuthResponse>): Promise<AuthResponse> {
-    const payload = async () => toRegisterDevice(await this.d.identity.getOrCreate(), this.d.deviceInfo());
+  private async withDevice(
+    call: (device: RegisterDevice) => Promise<AuthResponse>,
+  ): Promise<AuthResponse> {
+    const payload = async () =>
+      toRegisterDevice(
+        await this.d.identity.getOrCreate(),
+        this.d.deviceInfo(),
+      );
     try {
       return await call(await payload());
     } catch (err) {
-      if (err instanceof ApiError && err.code === 'device_id_conflict') {
+      if (err instanceof ApiError && err.code === "device_id_conflict") {
         await this.d.identity.reset();
         return call(await payload()); // fresh uuid + keys, one retry only
       }
@@ -75,21 +87,43 @@ export class AuthService {
     return auth;
   }
 
-  register(input: { email: string; password: string; displayName: string }): Promise<AuthResponse> {
+  register(input: {
+    email: string;
+    password: string;
+    displayName: string;
+  }): Promise<AuthResponse> {
     return this.withDevice(async (device) =>
-      this.establish(await this.d.http<AuthResponse>({ method: 'POST', path: '/api/auth/register', body: { ...input, device } })),
+      this.establish(
+        await this.d.http<AuthResponse>({
+          method: "POST",
+          path: "/api/auth/register",
+          body: { ...input, device },
+        }),
+      ),
     );
   }
 
   login(input: { email: string; password: string }): Promise<AuthResponse> {
     return this.withDevice(async (device) =>
-      this.establish(await this.d.http<AuthResponse>({ method: 'POST', path: '/api/auth/login', body: { ...input, device } })),
+      this.establish(
+        await this.d.http<AuthResponse>({
+          method: "POST",
+          path: "/api/auth/login",
+          body: { ...input, device },
+        }),
+      ),
     );
   }
 
   loginWithGoogle(idToken: string): Promise<AuthResponse> {
     return this.withDevice(async (device) =>
-      this.establish(await this.d.http<AuthResponse>({ method: 'POST', path: '/api/auth/google', body: { idToken, device } })),
+      this.establish(
+        await this.d.http<AuthResponse>({
+          method: "POST",
+          path: "/api/auth/google",
+          body: { idToken, device },
+        }),
+      ),
     );
   }
 
@@ -100,32 +134,41 @@ export class AuthService {
 
   /** Ask the server who we are (also proves the session is still alive). */
   async refreshMe(): Promise<PublicUser> {
-    const res = await this.d.api.request<{ user: PublicUser; deviceId: string }>('GET', '/api/auth/me');
+    const res = await this.d.api.request<{
+      user: PublicUser;
+      deviceId: string;
+    }>("GET", "/api/auth/me");
     await this.d.session.patchUser(res.user);
     return res.user;
   }
 
   async listDevices(): Promise<DeviceInfo[]> {
-    const res = await this.d.api.request<{ devices: DeviceInfo[] }>('GET', '/api/devices');
+    const res = await this.d.api.request<{ devices: DeviceInfo[] }>(
+      "GET",
+      "/api/devices",
+    );
     return res.devices;
   }
 
   async revokeDevice(serverDeviceId: string): Promise<void> {
-    await this.d.api.request<void>('DELETE', `/api/devices/${encodeURIComponent(serverDeviceId)}`);
+    await this.d.api.request<void>(
+      "DELETE",
+      `/api/devices/${encodeURIComponent(serverDeviceId)}`,
+    );
   }
 
   async logout(): Promise<LogoutResult> {
-    return this.endRemote('/api/auth/logout');
+    return this.endRemote("/api/auth/logout");
   }
 
   async logoutAll(): Promise<LogoutResult> {
-    return this.endRemote('/api/auth/logout-all');
+    return this.endRemote("/api/auth/logout-all");
   }
 
   private async endRemote(path: string): Promise<LogoutResult> {
     let serverConfirmed = true;
     try {
-      await this.d.api.request<void>('POST', path);
+      await this.d.api.request<void>("POST", path);
     } catch (err) {
       // SessionEndedError = the server already considers us logged out: that is fine.
       if (!(err instanceof SessionEndedError)) serverConfirmed = false;

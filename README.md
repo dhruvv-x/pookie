@@ -16,6 +16,8 @@ docs/PROTOCOL.md crypto design and metadata (read this first)
 - Phase 2b done: mobile shell (Expo dev build), login/signup/Google, device keys, secure session, Settings > devices.
   Setup walkthrough (Google Cloud, EAS, LAN, firewall): docs/MOBILE_SETUP.md
 
+- Phase 3a done (server realtime: sockets, sendDirect, sync, receipts, typing, session:revoked): docs/PROTOCOL.md section 16.
+
 ## API (Phase 2a)
 ```
 POST   /api/auth/register    {email, password, displayName, device}

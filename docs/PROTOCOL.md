@@ -40,8 +40,10 @@ For each device `d` in `D`:
 6. Envelope = `{ deviceId, ephemeralPublicKey, nonce, ciphertext }`
 
 Wire: `sendDirectMessageSchema` in `packages/shared`. The server validates that
-every envelope's `deviceId` belongs to a non-revoked device of the recipient
-or of the sender, and splits envelopes into two inbox entries (see 6).
+the envelope set is EXACTLY `D` (no duplicate, unknown/revoked or missing device;
+otherwise `409 device_set_changed` and the client refetches the device list,
+re-encrypts and retries with the same `clientId`), and splits envelopes into two
+inbox entries (see 6). The sending device never gets an envelope for itself.
 
 Plaintext `P` is a versioned, typed payload (text / image / voice / poll /
 location / reaction / edit / delete / receipts ...). The real type exists only
@@ -237,3 +239,38 @@ Rules the app follows:
 Known limitations: on iOS the Keychain survives an app reinstall, so a reinstall can restore a still-valid session.
 The Android dev build allows plain `http://` to the dev server (`usesCleartextTraffic`); production builds must use HTTPS
 and turn that flag off (Phase 11).
+
+## 16. Realtime (Phase 3a)
+
+Socket.IO on the API server (+ Redis adapter). Handshake: `io(url, { auth: { token: accessToken } })`; same checks
+as HTTP (valid JWT AND device not revoked). A rejected handshake is a `connect_error` whose `message` is the code
+(`token_expired` -> refresh and reconnect; `session_revoked`/`invalid_token` -> log out). Every socket joins
+`user:<userId>` and `device:<deviceDbId>`.
+
+| Client -> server | Ack / effect |
+|---|---|
+| `message:sendDirect` | `{ok:true,data:{messageId,seq}}` or `{ok:false,error:code}`. `seq` = seq of the copy in the SENDER'S inbox, `0` if the sender has no other device. Idempotent on `clientId` (a retry returns the same ids and pushes nothing twice). |
+| `sync:request {afterSeq,limit}` | `{messages,hasMore}`. Call after every (re)connect and on push wake-up. |
+| `message:delivered {seqs}` | sent -> delivered, sender gets `message:status`. |
+| `message:read {conversationId,upToSeq}` | -> read, sender gets `message:status`. (Read-receipt privacy toggle: Phase 4.) |
+| `typing {to,isTyping}` | forwarded, never stored; dropped silently if the recipient blocked the sender. |
+
+Server -> client: `message:new` (to the recipient's devices and to the sender's OTHER devices), `message:status`,
+`typing`, `session:revoked {reason}` (then the device's sockets are closed).
+
+Error codes: `bad_request`, `session_revoked`, `recipient_not_found`, `recipient_no_devices`, `device_set_changed`,
+`too_large`, `rate_limited`, `internal`.
+
+Rules for clients:
+- A synced entry may have no envelope for this device (it is the sender's own copy made for its OTHER devices, or the
+  device registered later). Skip it, but still advance the stored cursor.
+- Persist `message:new`/sync results BEFORE sending `message:delivered`.
+- Blocked senders get a normal ack and nothing is delivered (they cannot tell).
+- Disappearing timers and retention share `expiresAt` = now + min(retention, timer). A device that does not sync
+  within `MESSAGE_RETENTION_DAYS` loses the message.
+
+Limits per minute: sendDirect 60/user, sync 30/device, delivered 120/user, read 120/user, typing 120/user.
+Counters live in Redis and fail open if Redis is down.
+
+Known limitation: `seq` is allocated before the insert, so under heavy concurrency entry N+1 can become visible a
+moment before N. Clients should sync with a small overlap (`afterSeq = lastSeq - 20`) and dedupe by `messageId`.

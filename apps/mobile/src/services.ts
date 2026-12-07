@@ -1,4 +1,4 @@
-import { Platform } from 'react-native';
+﻿import { Platform } from 'react-native';
 import * as Device from 'expo-device';
 import type { TokenPair } from '@pookie/shared';
 import { ApiClient } from './api/client';
@@ -7,10 +7,12 @@ import { AuthService } from './auth/authService';
 import { DeviceIdentityStore } from './auth/deviceIdentityStore';
 import { SessionManager } from './auth/session';
 import { getSodium } from './auth/sodium';
+import { LocalDatabase } from './db/database';
 import { config } from './lib/config';
 import { createSecureKeyValueStore } from './lib/secureStore';
+import { ChatService, type PrivacySettings } from './realtime/socket';
+export type { PrivacySettings };
 
-// One instance of everything, created once when the app starts.
 const kv = createSecureKeyValueStore();
 const http = createHttp({ baseUrl: config.apiUrl });
 
@@ -23,6 +25,9 @@ const session = new SessionManager({
 const api = new ApiClient(http, session);
 const identity = new DeviceIdentityStore(kv, getSodium);
 
+export const localDb = new LocalDatabase(kv);
+export const chatService = new ChatService(session, identity, api, localDb);
+
 export const authService = new AuthService({
   http,
   api,
@@ -32,4 +37,9 @@ export const authService = new AuthService({
     name: (Device.modelName ?? Device.deviceName ?? (Platform.OS === 'ios' ? 'iPhone' : 'Android phone')).slice(0, 60),
     platform: Platform.OS === 'ios' ? 'ios' : 'android',
   }),
+});
+
+authService.onSignedOut(() => {
+  chatService.disconnect();
+  void localDb.clearAll();
 });
