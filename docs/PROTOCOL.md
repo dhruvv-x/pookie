@@ -54,7 +54,7 @@ inside `P`.
 The server stores only a coarse class: `text`, `media`, `control`. Everything
 else (image vs voice vs poll vs location, reactions, edits, deletes) is inside
 the ciphertext. `control` is used for edits, deletes, reactions, disappearing-timer changes and
-key messages so that they are indistinguishable from each other. Section 18 defines the Phase 7 payloads.
+key messages so that they are indistinguishable from each other. Section 18 defines the Phase 7 payloads and section 19 the group key messages (`skd`, `groupinfo`), which are also `control`.
 
 ## 5. Groups (sender keys)
 
@@ -156,7 +156,7 @@ a contact's device list or keys change.
 |---|---|
 | Who talks to whom, and when | sender/recipient ids, timestamps |
 | Message size, class (`text`/`media`/`control`) | padding is NOT implemented |
-| Group membership and roles | needed for fan-out |
+| Group membership and roles, group epoch | needed for fan-out. Group name, description and avatar are NOT visible (section 19) |
 | Device list, platform, push token (`Device.fcmToken`), last seen | |
 | When a device is woken by a push (timing only) | also visible to Expo / Google (FCM) / Apple (APNs), who see the token and the constant payload, never content |
 | Email address, display name, about | email is the account identifier and the contact-discovery key (exact match only) |
@@ -414,3 +414,84 @@ Nothing new except what section 12 lists: that a `control` message exists and wh
 through `expiresAt`. It cannot tell an edit from a delete, a reaction or a timer change, and it never sees `ref`,
 `replyTo`, `forwarded`, stars or text.
 
+## 19. Groups in detail (Phase 8)
+
+Groups use sender keys (section 5). This section is the contract; code follows it.
+
+**What the server knows.** Group id, member user ids, roles, `senderKeyEpoch`, `memberCount`, and the
+timing/size/class of every group message (section 12). The server does NOT know the group name,
+description or avatar. They travel only inside end-to-end encrypted `groupinfo` messages. The
+`Group.name` field of the Phase 1 schema is therefore unused (kept empty); it is dropped in Phase 8b.
+
+**Roles.** `owner` > `admin` > `member`. Exactly one owner.
+- add members: owner, admin
+- remove a member: owner (anyone except self), admin (plain members only)
+- leave: anyone. If the owner leaves, the server hands ownership to the longest-serving admin, otherwise
+  the longest-serving member
+- promote/demote admins, transfer ownership: owner only
+- change name/description (`groupinfo`) and the disappearing timer: owner, admin
+- edit/delete a message: its author only, as in section 18. Reactions: any member
+The server enforces membership and roles for the actions it performs (add, remove, role, epoch).
+Receivers re-check the sender's role for `groupinfo` and `timer`, because the server cannot read them.
+
+**Keys.** Per group, per member DEVICE, per epoch: a random 32-byte chain key `CK_0`.
+Message `i` (index starts at 0 in every epoch):
+`MK_i = HMAC-SHA256(CK_i, 0x01)`, `CK_{i+1} = HMAC-SHA256(CK_i, 0x02)`, then the old `CK_i` is erased.
+`MK_i` is used once and erased after decrypting (or kept in the skipped-key window).
+
+**Group message (wire: `groupPayloadSchema`, class `text|media|control`).**
+- plaintext `P` is the normal typed payload of section 18 (text, media, contact, location, edit, delete,
+  reaction, timer). `skd` and `groupinfo` are NEVER valid inside a group ciphertext.
+- `ciphertext = XChaCha20-Poly1305(MK_i, nonce, P, ad = AD)` with `AD = "pookie-v1-gad\n" + groupId + "\n" + epoch + "\n" + i + "\n" + senderDeviceId + "\n" + clientId`
+- `signature = Ed25519(signingKey of the sender device, "pookie-v1-gmsg\n" + groupId + "\n" + epoch + "\n" + i + "\n" + senderDeviceId + "\n" + nonce + "\n" + ciphertext)`
+  (strings exactly as on the wire; no field can contain a newline)
+- the sender device id is `WireMessage.senderDevice`, set by the server from the authenticated socket.
+- the signing key of the sender device comes from the device list (`/api/users/lookup` / group member
+  devices) and is verified with its `identityKeySignature` (section 2).
+- Receiver order: (1) find sender device + epoch chain, else park the message (below);
+  (2) verify the signature; (3) derive `MK_i` WITHOUT committing; (4) decrypt; (5) only if decrypt succeeds,
+  commit the new chain state. A bad signature or failed decrypt never advances a chain.
+- Skipped keys: if `i` is ahead of the chain, the keys in between are stored (at most
+  `LIMITS.maxSkippedKeys`, oldest evicted). A key is used once. `i` older than the chain without a stored
+  key is a replay and is dropped. A gap larger than the limit is dropped.
+- A message that arrives before the sender's `skd` (or for an epoch the receiver has no key for) is
+  stored encrypted in a local "parked" table and retried when the `skd` arrives.
+- The sending device does not decrypt its own message (it already has the plaintext). Its other devices
+  decrypt it with the chain key this device sent them.
+
+**`skd` (sender key distribution)**, a 1:1 `control` message (section 3) sent per target device:
+`{ v:1, type:"skd", groupId, epoch, chainIndex, chainKey, signature }` with
+`signature = Ed25519(sender signingKey, "pookie-v1-skd\n" + groupId + "\n" + epoch + "\n" + chainIndex + "\n" + senderDeviceId + "\n" + chainKey)`.
+A receiver accepts an `skd` only if the signature is valid for that sender device, the sender is a current
+member of the group (per the server) and `epoch` is not older than the group's current epoch.
+`chainKey` is the sender's chain key AT `chainIndex` (the current position), so a new member can read
+only messages sent after they joined, never older ones.
+Targets: every device of every other member, plus the sender's own other devices.
+
+**`groupinfo`**, a 1:1 `control` message from an owner/admin to every member device:
+`{ v:1, type:"groupinfo", groupId, name, description?, version }`. `version` increases on every change;
+the highest `version` wins (last-writer-wins). Receivers drop it if the sender is not owner/admin.
+
+**Create.** Client calls the server to create the group with the member ids, the server stores members and
+returns the group (epoch 0). The creator then (a) sends `groupinfo` to all members, (b) creates its chain
+`CK_0` and sends an `skd` to every member device and its own other devices. Every other member device does
+the same when it learns about the group (server event `group:changed`, or `GET /api/groups` after a sync).
+
+**Add member.** Admin adds via the server (epoch unchanged). Existing member devices send their current
+`skd` to the new member's devices; the new member's devices send theirs to everyone; an admin sends
+`groupinfo`. The new member cannot read history.
+
+**Remove / leave.** The server removes the member and increments `senderKeyEpoch`. It immediately stops
+delivering new group messages to the removed user. Every remaining member device generates a fresh `CK_0`
+for the new epoch and sends an `skd` to the remaining devices. The server rejects a group message whose
+epoch is not the current one with `409 epoch_changed`; the sender then rotates (if not done yet) and
+retries with the same `clientId`. A removed user keeps old messages they already have; they cannot get new keys.
+
+**Server fan-out.** `message:sendGroup` creates one inbox entry per active member user (including the
+sender's own entry when the sender has other devices). Idempotent on `(owner, sender, clientId)`.
+Blocked users: a member who blocked the sender simply does not receive it (the sender cannot tell).
+
+**Known limitations (groups).** No forward secrecy inside an epoch against someone who steals a device
+chain key before it is ratcheted (they can read forward messages of that epoch until the next rotation).
+Only removals rotate the epoch automatically; there is no periodic rotation yet. Group membership and
+roles are visible to the server.

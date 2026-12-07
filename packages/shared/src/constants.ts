@@ -41,6 +41,9 @@ export const LIMITS = {
   maxDisplayNameLength: 40,
   maxAboutLength: 140,
   maxGroupNameLength: 60,
+  maxGroupDescriptionLength: 500,
+  /** receivers keep at most this many skipped message keys per sender chain (docs/PROTOCOL.md section 19) */
+  maxSkippedKeys: 200,
   /** 5 MiB per multipart chunk (S3 minimum part size) */
   mediaChunkBytes: 5 * 1024 * 1024,
   maxMediaBytes: 100 * 1024 * 1024,
