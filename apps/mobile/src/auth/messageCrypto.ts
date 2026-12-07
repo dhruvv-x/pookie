@@ -10,11 +10,30 @@ export interface TargetDevice {
   identityKeySignature: string;
 }
 
-export interface PlaintextPayload {
-  v: 1;
-  type: 'text';
-  text: string;
-}
+export type PlaintextPayload =
+  | { v: 1; type: 'text'; text: string }
+  | {
+      v: 1;
+      type: 'media';
+      mediaKind: 'image' | 'video' | 'audio' | 'file';
+      mediaId: string;
+      fileKey: string;
+      nonce: string;
+      mime: string;
+      name: string;
+      size: number;
+      durationMs?: number;
+      caption?: string;
+    }
+  | { v: 1; type: 'contact'; name: string; phone?: string; email?: string }
+  | {
+      v: 1;
+      type: 'location';
+      latitude: number;
+      longitude: number;
+      label?: string;
+      liveUntil?: string;
+    };
 
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();

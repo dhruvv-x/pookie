@@ -1,3 +1,5 @@
+import { encryptAndUploadMedia, downloadAndDecryptMedia, type EncryptedMediaDescriptor } from '../media/mediaCrypto';
+import type { PlaintextPayload } from '../auth/messageCrypto';
 ﻿import { io, type Socket } from 'socket.io-client';
 import type {
   ClientToServerEvents,
@@ -27,6 +29,23 @@ export interface PrivacySettings {
   lastSeen: PrivacyLevel;
   readReceipts: boolean;
   profilePhoto: PrivacyLevel;
+}
+
+
+function summarizePayload(p: PlaintextPayload): string {
+  switch (p.type) {
+    case 'text':
+      return p.text;
+    case 'media':
+      if (p.mediaKind === 'image') return p.caption ? `?? ${p.caption}` : '?? Photo';
+      if (p.mediaKind === 'video') return p.caption ? `?? ${p.caption}` : '?? Video';
+      if (p.mediaKind === 'audio') return '?? Voice note';
+      return `?? ${p.name}`;
+    case 'contact':
+      return `?? Contact: ${p.name}`;
+    case 'location':
+      return p.liveUntil ? '?? Live location' : `?? ${p.label || 'Location'}`;
+  }
 }
 
 export class ChatService {
@@ -192,11 +211,14 @@ export class ChatService {
         await this.db.markMessageSending(msg.clientId);
         this.notify();
         try {
-          await this.transmitDirect({
+          const parsedPayload: PlaintextPayload = msg.payloadJson
+            ? (JSON.parse(msg.payloadJson) as PlaintextPayload)
+            : { v: 1, type: 'text', text: msg.text };
+          await this.transmitDirectPayload({
             clientId: msg.clientId,
             peerUserId: conv.peerUserId,
             peerEmail: conv.peerEmail || undefined,
-            text: msg.text,
+            payload: parsedPayload,
             myIdentity,
             attempt: 1,
           });
@@ -252,6 +274,8 @@ export class ChatService {
       if (!env) continue;
 
       let text = '[Encrypted message]';
+      let kind = 'text';
+      let payloadJson: string | null = null;
       try {
         const payload = await decryptEnvelope({
           myIdentity,
@@ -259,7 +283,9 @@ export class ChatService {
           clientId: m.clientId,
           envelope: env,
         });
-        text = payload.text;
+        text = summarizePayload(payload);
+        kind = payload.type;
+        payloadJson = JSON.stringify(payload);
       } catch {
         text = '[Unable to decrypt message]';
       }
@@ -273,6 +299,8 @@ export class ChatService {
         senderId: m.sender,
         senderDeviceId: m.senderDevice,
         text,
+        kind,
+        payloadJson,
         status: m.status,
         createdAt: m.createdAt,
         isMine,
@@ -433,7 +461,164 @@ await this.db.markMessageSent(params.clientId, ack.data.messageId, ack.data.seq)
 if (ack.data.seq > 0) await this.db.setLastSeq(ack.data.seq);
 this.notify();
 }
-sendTyping(peerUserId: string, isTyping: boolean) {
+  async resolveMediaUri(descriptor: EncryptedMediaDescriptor): Promise<string> {
+    return downloadAndDecryptMedia({ session: this.session, descriptor });
+  }
+
+  async sendMediaFile(params: {
+    conversationId: string;
+    peerUserId: string;
+    peerEmail?: string;
+    peerName: string;
+    localUri: string;
+    mediaKind: 'image' | 'video' | 'audio' | 'file';
+    mime: string;
+    name: string;
+    durationMs?: number;
+    caption?: string;
+  }): Promise<void> {
+    const desc = await encryptAndUploadMedia({
+      session: this.session,
+      peerUserId: params.peerUserId,
+      localUri: params.localUri,
+      mediaKind: params.mediaKind,
+      mime: params.mime,
+      name: params.name,
+      durationMs: params.durationMs,
+    });
+    await this.sendDirectPayload({
+      conversationId: params.conversationId,
+      peerUserId: params.peerUserId,
+      peerEmail: params.peerEmail,
+      peerName: params.peerName,
+      payload: { v: 1, type: 'media', ...desc, caption: params.caption },
+    });
+  }
+
+  async sendDirectPayload(params: {
+    conversationId: string;
+    peerUserId: string;
+    peerEmail?: string;
+    peerName: string;
+    payload: PlaintextPayload;
+  }): Promise<void> {
+    const stored = await this.session.get();
+    if (!stored) throw new Error('Not signed in');
+    const myIdentity = await this.identity.getOrCreate();
+
+    const sodium = await getSodium();
+    const clientId = uuidV4FromBytes(sodium.randombytes_buf(16));
+    const createdAt = new Date().toISOString();
+    const summary = summarizePayload(params.payload);
+    const payloadJson = JSON.stringify(params.payload);
+
+    await this.db.upsertConversation({
+      id: params.conversationId,
+      peerUserId: params.peerUserId,
+      peerName: params.peerName,
+      peerEmail: params.peerEmail,
+      lastMessageText: summary,
+      lastMessageAt: createdAt,
+    });
+
+    await this.db.insertOptimisticMessage({
+      clientId,
+      conversationId: params.conversationId,
+      senderId: stored.user.id,
+      senderDeviceId: myIdentity.deviceId,
+      text: summary,
+      kind: params.payload.type,
+      payloadJson,
+      status: 'sending',
+      createdAt,
+      isMine: 1,
+    });
+    this.notify();
+
+    try {
+      await this.transmitDirectPayload({
+        clientId,
+        peerUserId: params.peerUserId,
+        peerEmail: params.peerEmail,
+        payload: params.payload,
+        myIdentity,
+        attempt: 1,
+      });
+    } catch {
+      await this.db.markMessageFailed(clientId);
+      this.notify();
+    }
+  }
+
+  private async transmitDirectPayload(params: {
+    clientId: string;
+    peerUserId: string;
+    peerEmail?: string;
+    payload: PlaintextPayload;
+    myIdentity: DeviceIdentity;
+    attempt: number;
+  }): Promise<void> {
+    if (!this.socket?.connected) await this.connect();
+    if (!this.socket?.connected) throw new Error('Offline: queued in outbox');
+
+    const targets: TargetDevice[] = [];
+    if (params.peerEmail) {
+      const lookup = await this.lookupUserByEmail(params.peerEmail);
+      targets.push(...lookup.devices);
+    } else {
+      const peerDevices = await this.api.request<{ devices: TargetDevice[] }>(
+        'GET',
+        `/api/users/${encodeURIComponent(params.peerUserId)}/devices`,
+      );
+      targets.push(...peerDevices.devices);
+    }
+
+    const myDevices = await this.api.request<{ devices: Array<DeviceInfo & Partial<TargetDevice>> }>(
+      'GET',
+      '/api/devices',
+    );
+    for (const d of myDevices.devices) {
+      if (d.deviceId !== params.myIdentity.deviceId && d.identityKey && d.signingKey && d.identityKeySignature) {
+        targets.push({
+          deviceId: d.deviceId,
+          identityKey: d.identityKey,
+          signingKey: d.signingKey,
+          identityKeySignature: d.identityKeySignature,
+        });
+      }
+    }
+
+    const envelopes = await encryptEnvelopes({
+      senderIdentity: params.myIdentity,
+      recipients: targets,
+      clientId: params.clientId,
+      payload: params.payload,
+    });
+
+    const wireClass = params.payload.type === 'media' ? 'media' : 'text';
+    const ack = await new Promise<{ ok: true; data: { messageId: string; seq: number } } | { ok: false; error: string }>(
+      (resolve) => {
+        this.socket!.emit(
+          'message:sendDirect',
+          { clientId: params.clientId, to: params.peerUserId, class: wireClass, envelopes },
+          resolve,
+        );
+      },
+    );
+
+    if (!ack.ok) {
+      if (ack.error === 'device_set_changed' && params.attempt < 2) {
+        return this.transmitDirectPayload({ ...params, attempt: params.attempt + 1 });
+      }
+      throw new Error(ack.error);
+    }
+
+    await this.db.markMessageSent(params.clientId, ack.data.messageId, ack.data.seq);
+    if (ack.data.seq > 0) await this.db.setLastSeq(ack.data.seq);
+    this.notify();
+  }
+
+  sendTyping(peerUserId: string, isTyping: boolean) {
 if (this.socket?.connected) {
 this.socket.emit('typing', { to: peerUserId, isTyping });
 }

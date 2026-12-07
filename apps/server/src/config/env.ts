@@ -42,6 +42,9 @@ const envSchema = z.object({
   REFRESH_TOKEN_TTL_DAYS: z.coerce.number().int().min(1).max(90).default(30),
   MESSAGE_RETENTION_DAYS: z.coerce.number().int().min(1).max(365).default(30),
 
+  // Encrypted media blobs on local disk (dev / single instance). Use S3/R2 behind BlobStore in production.
+  MEDIA_DIR: z.string().min(1).default('./data/media'),
+
   // Optional until the phase that needs them
   S3_ENDPOINT: optionalString,
   S3_REGION: optionalString,

@@ -112,6 +112,13 @@ Each inbox has a monotonic `seq` (`Counter`, atomic `$inc`).
 
 The server sees blob size and upload/download timing, never the content or key.
 
+Media endpoints (v1 implementation): `POST /api/media/upload?peerId=` takes the raw ciphertext
+(`application/octet-stream`) and returns `{ mediaId, sizeBytes }`; `GET /api/media/:id` returns the
+ciphertext only to users in `Media.allowedUsers` (uploader + peer). Blobs sit behind a `BlobStore`
+interface (local disk now, S3/R2 later). The v1 client encrypts the whole file with one
+XChaCha20-Poly1305 call (key + nonce inside the E2EE payload); chunked secretstream, thumbnails and
+resumable multipart upload from the list above are a later upgrade.
+
 ## 9. Scheduled messages
 
 Encrypted on the device at schedule time and stored as ciphertext
@@ -132,7 +139,7 @@ Edge cases:
 
 Data-only FCM, high priority. Payload contains no plaintext, no sender name,
 no conversation id: only `{ type: "sync" }`. The app wakes, runs
-`sync:request`, decrypts locally and shows a local notification (notifee).
+`sync:request`, decrypts locally and shows a generic local notification (`expo-notifications`).
 iOS limitation: background wake for data-only pushes is best-effort and can be
 throttled. v1 accepts this; a Notification Service Extension that decrypts
 in-extension is a later hardening step.

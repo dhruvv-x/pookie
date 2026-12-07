@@ -24,6 +24,8 @@ export interface MessageRow {
   senderId: string;
   senderDeviceId: string;
   text: string;
+  kind?: string;
+  payloadJson?: string | null;
   status: DeliveryStatus | 'sending' | 'failed';
   createdAt: string;
   isMine: number;
@@ -90,7 +92,9 @@ export class LocalDatabase {
         text TEXT NOT NULL,
         status TEXT NOT NULL,
         createdAt TEXT NOT NULL,
-        isMine INTEGER NOT NULL DEFAULT 0
+        isMine INTEGER NOT NULL DEFAULT 0,
+        kind TEXT NOT NULL DEFAULT 'text',
+        payloadJson TEXT
       );
       CREATE INDEX IF NOT EXISTS idx_messages_conv_time ON messages(conversationId, createdAt ASC);
     `);
@@ -98,6 +102,8 @@ export class LocalDatabase {
     await db.execAsync('ALTER TABLE conversations ADD COLUMN pinnedAt TEXT').catch(() => undefined);
     await db.execAsync('ALTER TABLE conversations ADD COLUMN archived INTEGER NOT NULL DEFAULT 0').catch(() => undefined);
     await db.execAsync('ALTER TABLE conversations ADD COLUMN muted INTEGER NOT NULL DEFAULT 0').catch(() => undefined);
+    await db.execAsync("ALTER TABLE messages ADD COLUMN kind TEXT NOT NULL DEFAULT 'text'").catch(() => undefined);
+    await db.execAsync('ALTER TABLE messages ADD COLUMN payloadJson TEXT').catch(() => undefined);
 
     this.db = db;
     return db;
@@ -202,9 +208,9 @@ export class LocalDatabase {
   async insertOptimisticMessage(msg: Omit<MessageRow, 'messageId' | 'seq'>): Promise<void> {
     const db = await this.open();
     await db.runAsync(
-      `INSERT OR IGNORE INTO messages (clientId, messageId, seq, conversationId, senderId, senderDeviceId, text, status, createdAt, isMine)
-       VALUES (?, NULL, 0, ?, ?, ?, ?, ?, ?, ?)`,
-      [msg.clientId, msg.conversationId, msg.senderId, msg.senderDeviceId, msg.text, msg.status, msg.createdAt, msg.isMine],
+      `INSERT OR IGNORE INTO messages (clientId, messageId, seq, conversationId, senderId, senderDeviceId, text, kind, payloadJson, status, createdAt, isMine)
+       VALUES (?, NULL, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [msg.clientId, msg.conversationId, msg.senderId, msg.senderDeviceId, msg.text, msg.kind ?? 'text', msg.payloadJson ?? null, msg.status, msg.createdAt, msg.isMine],
     );
   }
 
@@ -236,9 +242,9 @@ export class LocalDatabase {
   async upsertIncomingMessage(msg: MessageRow): Promise<boolean> {
     const db = await this.open();
     const res = await db.runAsync(
-      `INSERT OR IGNORE INTO messages (clientId, messageId, seq, conversationId, senderId, senderDeviceId, text, status, createdAt, isMine)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      [msg.clientId, msg.messageId, msg.seq, msg.conversationId, msg.senderId, msg.senderDeviceId, msg.text, msg.status, msg.createdAt, msg.isMine],
+      `INSERT OR IGNORE INTO messages (clientId, messageId, seq, conversationId, senderId, senderDeviceId, text, kind, payloadJson, status, createdAt, isMine)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [msg.clientId, msg.messageId, msg.seq, msg.conversationId, msg.senderId, msg.senderDeviceId, msg.text, msg.kind ?? 'text', msg.payloadJson ?? null, msg.status, msg.createdAt, msg.isMine],
     );
     if (res.changes === 0 && msg.messageId) {
       await db.runAsync(
