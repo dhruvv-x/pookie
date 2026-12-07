@@ -5,9 +5,11 @@ import { getAuth, requireAuth } from '../middleware/auth';
 import { makeLimiter } from '../middleware/rateLimit';
 import type { AuthDeps } from '../services/auth';
 import { listPublicDevices } from '../services/devices';
+import { blockUser, listBlockedUsers, reportUser, unblockUser } from '../services/moderation';
+import type { ModerationDeps } from '../services/moderation';
 import { notFound } from '../utils/errors';
 
-export function createUsersRouter(deps: AuthDeps): Router {
+export function createUsersRouter(deps: AuthDeps, moderation?: Omit<ModerationDeps, 'users'>): Router {
   const router = Router();
   router.use(requireAuth(deps));
 
@@ -42,6 +44,28 @@ export function createUsersRouter(deps: AuthDeps): Router {
     const id = objectIdSchema.parse(req.params.id);
     res.json({ devices: await listPublicDevices(deps, id) });
   });
+
+  // Phase 10b: block / report (PROTOCOL.md section 21). Registered only when the stores are provided.
+  if (moderation) {
+    const mod: ModerationDeps = { ...moderation, users: deps.users };
+    const blockLimit = makeLimiter('user-block', 60_000, 30, (req) => `u:${getAuth(req).userId}`);
+    const blockListLimit = makeLimiter('user-block-list', 60_000, 60, (req) => `u:${getAuth(req).userId}`);
+    const reportLimit = makeLimiter('user-report', 60 * 60_000, 10, (req) => `u:${getAuth(req).userId}`);
+
+    router.get('/blocked', blockListLimit, async (req, res) => {
+      res.json({ users: await listBlockedUsers(mod, getAuth(req).userId) });
+    });
+    router.post('/:id/block', blockLimit, async (req, res) => {
+      res.json(await blockUser(mod, getAuth(req).userId, objectIdSchema.parse(req.params.id)));
+    });
+    router.delete('/:id/block', blockLimit, async (req, res) => {
+      res.json(await unblockUser(mod, getAuth(req).userId, objectIdSchema.parse(req.params.id)));
+    });
+    router.post('/:id/report', reportLimit, async (req, res) => {
+      const result = await reportUser(mod, getAuth(req).userId, objectIdSchema.parse(req.params.id), req.body);
+      res.status(201).json(result);
+    });
+  }
 
   return router;
 }

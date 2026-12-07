@@ -1,9 +1,9 @@
 import { Group } from '../models/Group';
 import { GroupMember } from '../models/GroupMember';
-import type { GroupMemberRecord, GroupRecord, GroupStore } from './types';
+import type { BlockStore, GroupMemberRecord, GroupRecord, GroupStore, ReportStore } from './types';
 import { notFound } from '../utils/errors';
 import { Types } from 'mongoose';
-import { Block, Device, Message, RefreshToken, User, nextInboxSeq } from '../models';
+import { Block, Device, Message, RefreshToken, Report, User, nextInboxSeq } from '../models';
 import { AppError } from '../utils/errors';
 import type { WireMessage } from '@pookie/shared';
 import type {
@@ -539,6 +539,46 @@ export function createMongoGroupStore(): GroupStore {
       await GroupMember.updateOne({ group: oid(groupId), user: oid(oldOwnerId) }, { $set: { role: 'admin' } });
       await GroupMember.updateOne({ group: oid(groupId), user: oid(newOwnerId) }, { $set: { role: 'owner' } });
       return true;
+    },
+  };
+}
+
+// ---------------- block / report (Phase 10b) ----------------
+export function createMongoBlockStore(): BlockStore {
+  return {
+    async add(blocker, blocked, now) {
+      const res = await Block.updateOne(
+        { blocker: oid(blocker), blocked: oid(blocked) },
+        { $setOnInsert: { createdAt: now } },
+        { upsert: true },
+      );
+      return { created: res.upsertedCount > 0 };
+    },
+    async remove(blocker, blocked) {
+      const res = await Block.deleteOne({ blocker: oid(blocker), blocked: oid(blocked) });
+      return res.deletedCount > 0;
+    },
+    async list(blocker) {
+      const docs = await Block.find({ blocker: oid(blocker) })
+        .sort({ createdAt: -1 })
+        .limit(1000)
+        .lean<Array<{ blocked: Types.ObjectId; createdAt: Date }>>();
+      return docs.map((d) => ({ userId: d.blocked.toHexString(), createdAt: d.createdAt }));
+    },
+  };
+}
+
+export function createMongoReportStore(): ReportStore {
+  return {
+    async create(r) {
+      const doc = await Report.create({
+        reporter: oid(r.reporter),
+        reportedUser: oid(r.reportedUser),
+        reason: r.reason,
+        ...(r.note ? { note: r.note } : {}),
+        evidence: r.evidence,
+      });
+      return { id: doc.id as string };
     },
   };
 }

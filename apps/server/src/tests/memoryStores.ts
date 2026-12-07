@@ -2,7 +2,10 @@ import { randomUUID } from 'node:crypto';
 import { AppError } from '../utils/errors';
 import type { GroupRole } from '@pookie/shared';
 import type {
+  BlockStore,
   DeviceFields,
+  NewReport,
+  ReportStore,
   GroupMemberRecord,
   GroupRecord,
   GroupStore,
@@ -245,4 +248,33 @@ oldM.role = 'admin';
 newM.role = 'owner';
 return true;
 }
+}
+
+/** Phase 10b */
+export class MemoryBlockStore implements BlockStore {
+  readonly blocks = new Map<string, Date>(); // "blocker:blocked"
+  async add(blocker: string, blocked: string, now: Date) {
+    const key = `${blocker}:${blocked}`;
+    if (this.blocks.has(key)) return { created: false };
+    this.blocks.set(key, now);
+    return { created: true };
+  }
+  async remove(blocker: string, blocked: string) {
+    return this.blocks.delete(`${blocker}:${blocked}`);
+  }
+  async list(blocker: string) {
+    return [...this.blocks.entries()]
+      .filter(([k]) => k.startsWith(`${blocker}:`))
+      .map(([k, createdAt]) => ({ userId: k.slice(blocker.length + 1), createdAt }))
+      .sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime());
+  }
+}
+
+export class MemoryReportStore implements ReportStore {
+  readonly reports: Array<NewReport & { id: string }> = [];
+  async create(r: NewReport) {
+    const id = String(this.reports.length + 1).padStart(24, '0');
+    this.reports.push({ ...r, id });
+    return { id };
+  }
 }

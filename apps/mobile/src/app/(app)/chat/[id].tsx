@@ -13,8 +13,9 @@ import {
   View,
 } from "react-native";
 import { AudioModule, RecordingPresets, useAudioRecorder } from "expo-audio";
-import { DISAPPEARING_UI_PRESETS } from "@pookie/shared";
+import { DISAPPEARING_UI_PRESETS, REPORT_REASONS, type ReportReason } from "@pookie/shared";
 import { AppText } from "../../../components/AppText";
+import { ActionList, type ListAction } from "../../../components/ActionList";
 import { ForwardPicker } from "../../../components/ForwardPicker";
 import { MessageActionSheet, type SheetAction } from "../../../components/MessageActionSheet";
 import { MessageBubble, summarizeReactions } from "../../../components/MessageBubble";
@@ -68,6 +69,9 @@ export default function ChatScreen() {
   const [subtitle, setSubtitle] = useState<string>("");
   const [sendError, setSendError] = useState<string | null>(null);
   const [keyChanged, setKeyChanged] = useState(false);
+  const [peerBlocked, setPeerBlocked] = useState(false);
+  const [menuOpen, setMenuOpen] = useState(false);
+  const [reportOpen, setReportOpen] = useState(false);
   const [nearBottom, setNearBottom] = useState(true);
   const [unseenBelow, setUnseenBelow] = useState(0);
   const [recording, setRecording] = useState(false);
@@ -142,8 +146,12 @@ export default function ChatScreen() {
     if (!peerUserIdForKeys) return;
     let alive = true;
     void chatService.refreshPeerKeys(peerUserIdForKeys).then((v) => alive && setKeyChanged(v)).catch(() => undefined);
+    // Phase 10b: local copy first (works offline), then the server list.
+    void chatService.isBlocked(peerUserIdForKeys).then((v) => alive && setPeerBlocked(v));
+    void chatService.listBlockedUsers().catch(() => undefined);
     const unsub = chatService.subscribe(() => {
       void chatService.hasKeyChangeBanner(peerUserIdForKeys).then((v) => alive && setKeyChanged(v));
+      void chatService.isBlocked(peerUserIdForKeys).then((v) => alive && setPeerBlocked(v));
     });
     return () => {
       alive = false;
@@ -427,6 +435,78 @@ export default function ChatScreen() {
     return list;
   };
 
+  const peerLabel = conv?.peerName ?? "this contact";
+
+  const confirmBlock = () => {
+    if (!conv) return;
+    Alert.alert(`Block ${peerLabel}?`, "They will not be able to message you, and they will not be told. Messages they send while blocked are never delivered.", [
+      { text: "Cancel", style: "cancel" },
+      {
+        text: "Block",
+        style: "destructive",
+        onPress: () => {
+          void chatService.blockUser(conv.peerUserId).catch((err) => Alert.alert("Could not block", describeError(err)));
+        },
+      },
+    ]);
+  };
+
+  const doUnblock = () => {
+    if (!conv) return;
+    void chatService.unblockUser(conv.peerUserId).catch((err) => Alert.alert("Could not unblock", describeError(err)));
+  };
+
+  const sendReport = (reason: ReportReason) => {
+    if (!conv) return;
+    setReportOpen(false);
+    Alert.alert(
+      `Report ${peerLabel}?`,
+      "Only the reason is sent to POOKIE. No messages are attached, and the server cannot read your chat.",
+      [
+        { text: "Cancel", style: "cancel" },
+        {
+          text: "Send report",
+          onPress: () => {
+            void (async () => {
+              try {
+                await chatService.reportUser(conv.peerUserId, { reason });
+                if (peerBlocked) {
+                  Alert.alert("Report sent", "Thank you.");
+                } else {
+                  Alert.alert("Report sent", `Do you also want to block ${peerLabel}?`, [
+                    { text: "Not now", style: "cancel" },
+                    { text: "Block", style: "destructive", onPress: confirmBlock },
+                  ]);
+                }
+              } catch (err) {
+                Alert.alert("Could not send the report", describeError(err));
+              }
+            })();
+          },
+        },
+      ],
+    );
+  };
+
+  const menuActions: ListAction[] = conv
+    ? [
+        { key: "verify", label: "Verify safety number", onPress: () => { setMenuOpen(false); router.push("/verify/" + encodeURIComponent(conv.peerUserId)); } },
+        peerBlocked
+          ? { key: "unblock", label: `Unblock ${peerLabel}`, onPress: () => { setMenuOpen(false); doUnblock(); } }
+          : { key: "block", label: `Block ${peerLabel}`, danger: true, onPress: () => { setMenuOpen(false); confirmBlock(); } },
+        { key: "report", label: `Report ${peerLabel}`, danger: true, onPress: () => { setMenuOpen(false); setReportOpen(true); } },
+      ]
+    : [];
+
+  const REASON_LABELS: Record<ReportReason, string> = {
+    spam: "Spam",
+    abuse: "Abuse",
+    harassment: "Harassment",
+    illegal: "Illegal content",
+    other: "Something else",
+  };
+  const reportActions: ListAction[] = REPORT_REASONS.map((r) => ({ key: r, label: REASON_LABELS[r], onPress: () => sendReport(r) }));
+
   const handleTimerMenu = () => {
     if (!conv) return;
     Alert.alert(
@@ -542,7 +622,7 @@ export default function ChatScreen() {
               ) : null}
             </View>
           ),
-          headerRight: () => (<View style={{ flexDirection: 'row', alignItems: 'center', gap: 12 }}>{!isGroupChat && conv ? (<Pressable onPress={() => router.push('/verify/' + encodeURIComponent(conv.peerUserId))} hitSlop={10} accessibilityLabel="Verify safety number"><AppText style={{ fontSize: 18 }}>{"\u{1F512}"}</AppText></Pressable>) : null}<Pressable onPress={() => (searchOpen ? closeSearch() : setSearchOpen(true))} hitSlop={10} accessibilityLabel="Search in chat"><AppText style={{ fontSize: 18 }}>{"\u{1F50D}"}</AppText></Pressable>{isGroupChat ? (<Pressable onPress={() => router.push('/group/' + encodeURIComponent(groupId))} hitSlop={10}><AppText variant='caption' style={{ fontWeight: '700' }}>Info</AppText></Pressable>) : null}
+          headerRight: () => (<View style={{ flexDirection: 'row', alignItems: 'center', gap: 12 }}>{!isGroupChat && conv ? (<Pressable onPress={() => router.push('/verify/' + encodeURIComponent(conv.peerUserId))} hitSlop={10} accessibilityLabel="Verify safety number"><AppText style={{ fontSize: 18 }}>{"\u{1F512}"}</AppText></Pressable>) : null}{!isGroupChat && conv ? (<Pressable onPress={() => setMenuOpen(true)} hitSlop={10} accessibilityLabel="More options"><AppText style={{ fontSize: 20, fontWeight: '700' }}>{"\u22EE"}</AppText></Pressable>) : null}<Pressable onPress={() => (searchOpen ? closeSearch() : setSearchOpen(true))} hitSlop={10} accessibilityLabel="Search in chat"><AppText style={{ fontSize: 18 }}>{"\u{1F50D}"}</AppText></Pressable>{isGroupChat ? (<Pressable onPress={() => router.push('/group/' + encodeURIComponent(groupId))} hitSlop={10}><AppText variant='caption' style={{ fontWeight: '700' }}>Info</AppText></Pressable>) : null}
             <Pressable onPress={handleTimerMenu} hitSlop={10} accessibilityLabel="Disappearing messages">
               <AppText style={{ fontSize: 20 }}>{conv && conv.disappearSeconds > 0 ? "\u23F3" : "\u23F1\uFE0F"}</AppText>
             </Pressable></View>
@@ -699,6 +779,23 @@ export default function ChatScreen() {
         </View>
       ) : null}
 
+      {peerBlocked && !isGroupChat ? (
+        <View style={[styles.banner, { backgroundColor: colors.surface, borderTopColor: colors.border }]}>
+          <View style={styles.bannerText}>
+            <AppText variant="caption" style={{ fontWeight: "700" }}>
+              You blocked {peerLabel}
+            </AppText>
+            <AppText variant="caption" muted>
+              Unblock to send messages.
+            </AppText>
+          </View>
+          <Pressable hitSlop={10} onPress={doUnblock} accessibilityLabel="Unblock">
+            <AppText variant="caption" style={{ color: colors.accent, fontWeight: "700" }}>
+              Unblock
+            </AppText>
+          </Pressable>
+        </View>
+      ) : (
       <View
         style={[
           styles.composer,
@@ -751,6 +848,16 @@ export default function ChatScreen() {
           </Pressable>
         )}
       </View>
+      )}
+
+      <ActionList visible={menuOpen} title={peerLabel} actions={menuActions} onClose={() => setMenuOpen(false)} />
+      <ActionList
+        visible={reportOpen}
+        title={`Report ${peerLabel}`}
+        subtitle="Choose a reason. No messages are attached."
+        actions={reportActions}
+        onClose={() => setReportOpen(false)}
+      />
 
       <MessageActionSheet
         visible={actionRow != null}

@@ -50,6 +50,7 @@ import {
 } from '../media/mediaCrypto';
 import { shouldNotify } from '../push/policy';
 import { computeNumber, deriveSafetyView, keySetOf, showKeyChangeBanner, type SafetyView } from '../chat/peerSafety';
+import type { BlockedUser, ReportUserInput } from '@pookie/shared';
 
 type TypedSocket = Socket<ServerToClientEvents, ClientToServerEvents>;
 
@@ -1370,6 +1371,57 @@ appActive: AppState.currentState === 'active',
     return conversationId;
   }
 
+  // ---------------------------------------------------------------- Phase 10b: block / report
+
+  private blockedIds = new Set<string>();
+  private blockedLoaded = false;
+
+  /** True while I have blocked this user. Reads the local copy (works offline). */
+  async isBlocked(userId: string): Promise<boolean> {
+    if (!this.blockedLoaded) {
+      this.blockedIds = new Set(await this.db.getBlockedIds());
+      this.blockedLoaded = true;
+    }
+    return this.blockedIds.has(userId);
+  }
+
+  /** Sign-out: the next account must not see this account's blocked ids. */
+  resetBlockedCache(): void {
+    this.blockedIds = new Set();
+    this.blockedLoaded = false;
+  }
+
+  private async storeBlocked(ids: string[]): Promise<void> {
+    this.blockedIds = new Set(ids);
+    this.blockedLoaded = true;
+    await this.db.setBlockedIds(ids);
+    this.notify();
+  }
+
+  /** The server list is the source of truth: fetch it, keep a local copy. */
+  async listBlockedUsers(): Promise<BlockedUser[]> {
+    const res = await this.api.request<{ users: BlockedUser[] }>('GET', '/api/users/blocked');
+    await this.storeBlocked(res.users.map((u) => u.id));
+    return res.users;
+  }
+
+  async blockUser(userId: string): Promise<void> {
+    await this.api.request<{ blocked: true }>('POST', `/api/users/${encodeURIComponent(userId)}/block`);
+    await this.isBlocked(userId); // make sure the local set is loaded before adding to it
+    await this.storeBlocked([...this.blockedIds, userId]);
+  }
+
+  async unblockUser(userId: string): Promise<void> {
+    await this.api.request<{ blocked: false }>('DELETE', `/api/users/${encodeURIComponent(userId)}/block`);
+    await this.isBlocked(userId);
+    await this.storeBlocked([...this.blockedIds].filter((id) => id !== userId));
+  }
+
+  /** Sends reason + note (and evidence only if the caller passes some). Nothing is attached automatically. */
+  async reportUser(userId: string, input: ReportUserInput): Promise<void> {
+    await this.api.request<{ id: string }>('POST', `/api/users/${encodeURIComponent(userId)}/report`, input);
+  }
+
   // ---------------------------------------------------------------- Phase 10: safety numbers
 
   /** Records the peer's key set (PROTOCOL.md section 11). Never throws: a send must not fail because of this. */
@@ -1500,6 +1552,8 @@ appActive: AppState.currentState === 'active',
   }): Promise<void> {
     const stored = await this.session.get();
     if (!stored) throw new Error('Not signed in');
+    // The server would not stop this message, so the app does (PROTOCOL.md section 21).
+    if (await this.isBlocked(params.peerUserId)) throw new Error('peer_blocked');
     const myIdentity = await this.identity.getOrCreate();
 
     // The conversation's disappearing timer is stamped into every new message (inside the encrypted payload).

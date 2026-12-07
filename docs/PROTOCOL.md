@@ -595,3 +595,38 @@ in screen state (never stored).
 2. Scrubbed text can remain in free pages of the encrypted database file until SQLite reuses them (true for the
    `messages` table as well). It is protected by SQLCipher, not erased.
 3. The index is a second plaintext copy of visible message text inside the encrypted database.
+
+## 21. Block and report (Phase 10b)
+
+Blocking is enforced by the server (it is the only party that can drop traffic) and mirrored on the phone for the UI.
+Reporting sends the server only what the reporter chooses to attach.
+
+**Server API** (all authenticated; the actor is the JWT user).
+- `POST /api/users/:id/block` blocks user `:id`. Idempotent. `400` when `:id` is the caller, `404` for an unknown user.
+  Answer: `{ blocked: true }`.
+- `DELETE /api/users/:id/block` removes the block. Idempotent (also when there was none). Answer: `{ blocked: false }`.
+- `GET /api/users/blocked` lists the caller's blocks: `{ users: [{ id, displayName, blockedAt }] }`, newest first.
+- `POST /api/users/:id/report` body `reportUserSchema`: `{ reason, note?, evidence? }`. `reason` is one of
+  `spam | abuse | harassment | illegal | other`, `note` <= 1000 chars, `evidence` <= 10 items
+  `{ messageId, sentAt, plaintext <= 4000 }`. Answer `201 { id }`. `400` for yourself, `404` for an unknown user.
+  Reporting does not block and blocking does not report; the app offers both on the same screen.
+- Limits: block/unblock 30 per minute per user, report 10 per hour per user, list 60 per minute per user.
+
+**What a block does (unchanged server rules, sections 16 and 19).** Messages, typing events and group fan-out copies
+from the blocked user to the blocker are dropped; the sender still gets a normal ack and cannot tell. No push wake-up is
+sent. The blocker's own messages to the blocked user are NOT stopped by the server, so the app refuses to send while the
+block exists ("You blocked X. Unblock to send."). Groups: the server skips a blocked member in a fan-out and does not add
+a blocked user to a group (either direction, section 19). Messages dropped while blocked are gone for good: unblocking does
+not deliver them.
+
+**Phone.** The server list is the source of truth. The app keeps a copy of the blocked user ids in the local database
+(`meta` key `blocked_v1`) so the chat can show the state offline, and refreshes it on app start, when a chat opens
+and after every block/unblock. A blocked contact stays in the chat list and the history stays on the device.
+
+**Evidence.** A report may carry up to 10 messages the reporter picked. The app decrypts them locally and uploads the
+plaintext on purpose: this is the one place where message text reaches the server, and only for messages the reporter
+chose. The app shows this before sending. The v1 report screen sends reason and note only; attaching messages comes later.
+The server never learns anything about messages the reporter did not attach.
+
+**Known limitations.** Presence (`presence:update`, last seen) is not yet hidden from a blocked user. The server cannot
+tell a blocked ack from a delivered one, by design, so the blocked person is never informed.

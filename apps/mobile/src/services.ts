@@ -44,5 +44,6 @@ export const authService = new AuthService({
 authService.onSignedOut(() => {
   chatService.disconnect();
   void pushService.clearLocalNotifications();
+  chatService.resetBlockedCache();
   void localDb.clearAll();
 });

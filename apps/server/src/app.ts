@@ -1,5 +1,11 @@
 import { createGroupsRouter } from './routes/groups';
-import { createMongoDeviceStore, createMongoGroupStore, createMongoMessageStore } from './stores/mongo';
+import {
+  createMongoBlockStore,
+  createMongoDeviceStore,
+  createMongoGroupStore,
+  createMongoMessageStore,
+  createMongoReportStore,
+} from './stores/mongo';
 import type { GroupStore, MessageStore } from './stores/types';
 import { createPrivacyRouter } from './routes/privacy';
 import cors from 'cors';
@@ -73,7 +79,10 @@ export function createApp(deps: AuthDeps = buildDeps(), extra?: { groups?: Group
     '/api/media',
     createMediaRouter(deps, { blobs: createDiskBlobStore(env.MEDIA_DIR), retentionDays: env.MESSAGE_RETENTION_DAYS }),
   );
-  app.use('/api/users', createUsersRouter(deps));
+  app.use(
+    '/api/users',
+    createUsersRouter(deps, { blocks: createMongoBlockStore(), reports: createMongoReportStore() }),
+  );
   app.use('/api/users', createPrivacyRouter(deps));
   app.use('/api/groups', createGroupsRouter(deps, { groups: extra?.groups ?? createMongoGroupStore(), users: deps.users, devices: deps.devices ?? createMongoDeviceStore(), messages: extra?.messages ?? createMongoMessageStore() }));
 

@@ -1,4 +1,13 @@
-import type { DeliveryStatus, Envelope, GroupPayload, GroupRole, MessageClass, RegisterDevice, WireMessage } from '@pookie/shared';
+import type {
+  DeliveryStatus,
+  Envelope,
+  GroupPayload,
+  GroupRole,
+  MessageClass,
+  RegisterDevice,
+  ReportReason,
+  WireMessage,
+} from '@pookie/shared';
 
 export interface UserRecord {
   id: string;
@@ -166,4 +175,26 @@ export interface GroupStore {
   removeMemberAndBumpEpoch(groupId: string, targetUserId: string, nextOwnerId: string | null, now: Date): Promise<{ group: GroupRecord }>;
   setMemberRole(groupId: string, targetUserId: string, role: GroupRole): Promise<GroupMemberRecord | null>;
   transferOwnership(groupId: string, oldOwnerId: string, newOwnerId: string): Promise<boolean>;
+}
+
+/** Phase 10b: one-directional blocks (PROTOCOL.md section 21). `MessageStore.isBlocked` is the read used on the message path. */
+export interface BlockStore {
+  /** Idempotent. `created` is false when the block already existed. */
+  add(blocker: string, blocked: string, now: Date): Promise<{ created: boolean }>;
+  /** Idempotent. Returns whether a block was removed. */
+  remove(blocker: string, blocked: string): Promise<boolean>;
+  /** Newest first. */
+  list(blocker: string): Promise<Array<{ userId: string; createdAt: Date }>>;
+}
+
+export interface NewReport {
+  reporter: string;
+  reportedUser: string;
+  reason: ReportReason;
+  note?: string;
+  evidence: Array<{ messageId: string; sentAt: Date; plaintext: string }>;
+}
+
+export interface ReportStore {
+  create(report: NewReport): Promise<{ id: string }>;
 }

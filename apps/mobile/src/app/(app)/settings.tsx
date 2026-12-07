@@ -1,6 +1,7 @@
 import { Switch } from 'react-native';
 import { chatService, type PrivacySettings } from '../../services';
 import { useCallback, useEffect, useState } from 'react';
+import { useRouter } from 'expo-router';
 import { Alert, StyleSheet, View } from 'react-native';
 import type { DeviceInfo } from '@pookie/shared';
 import { SessionEndedError } from '../../api/errors';
@@ -19,6 +20,7 @@ import { useTheme } from '../../theme/useTheme';
 export default function SettingsScreen() {
   const { colors } = useTheme();
   const user = useAuthStore((s) => s.user);
+  const router = useRouter();
   const logout = useAuthStore((s) => s.logout);
   const logoutAll = useAuthStore((s) => s.logoutAll);
 
@@ -154,6 +156,9 @@ export default function SettingsScreen() {
           </View>
         </View>
       ) : null}
+
+      <AppText variant="title">Blocked contacts</AppText>
+      <Button title="Manage blocked contacts" variant="secondary" onPress={() => router.push('/blocked')} />
 
       <AppText variant="title">Devices</AppText>
 

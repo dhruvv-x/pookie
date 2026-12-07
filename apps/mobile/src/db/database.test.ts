@@ -356,3 +356,13 @@ describe('LocalDatabase Phase 10 peer keys', () => {
   });
 });
 
+
+describe('LocalDatabase Phase 10b blocked ids', () => {
+  it('starts empty, stores a de-duplicated list and survives a bad value', async () => {
+    expect(await db.getBlockedIds()).toEqual([]);
+    await db.setBlockedIds([PEER, PEER, 'c'.repeat(24)]);
+    expect(await db.getBlockedIds()).toEqual([PEER, 'c'.repeat(24)]);
+    await db.setBlockedIds([]);
+    expect(await db.getBlockedIds()).toEqual([]);
+  });
+});
