@@ -18,11 +18,11 @@
       "expo-router",
       [
         "expo-build-properties",
-        {
-          "android": {
-            "usesCleartextTraffic": true
-          }
-        }
+        { "android": { "usesCleartextTraffic": true } }
+      ],
+      [
+        "@react-native-google-signin/google-signin",
+        { "iosUrlScheme": "com.googleusercontent.apps.427167466897-r9rggomqoppggktk5hik88c7mhf9bdlj" }
       ]
     ]
   }
