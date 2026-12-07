@@ -1,13 +1,14 @@
 import { useFocusEffect, useRouter } from 'expo-router';
-import { useCallback, useEffect, useState } from 'react';
-import { Alert, FlatList, Pressable, StyleSheet, View } from 'react-native';
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { Alert, FlatList, Pressable, StyleSheet, TextInput, View } from 'react-native';
 import { AppText } from '../../components/AppText';
 import { Button } from '../../components/Button';
 import { EmptyState } from '../../components/EmptyState';
 import { Screen } from '../../components/Screen';
 import { TextField } from '../../components/TextField';
-import type { ConversationRow } from '../../db/database';
+import type { ConversationRow, SearchHit } from '../../db/database';
 import { describeError } from '../../lib/errorMessages';
+import { formatLastSeen } from '../../lib/time';
 import { chatService, localDb } from '../../services';
 import { useAuthStore } from '../../store/authStore';
 import { useTheme } from '../../theme/useTheme';
@@ -23,6 +24,36 @@ export default function HomeScreen() {
   const [email, setEmail] = useState('');
   const [searching, setSearching] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [searchText, setSearchText] = useState('');
+  const [hits, setHits] = useState<SearchHit[]>([]);
+  const [chatNames, setChatNames] = useState<Record<string, string>>({});
+  const searchSeq = useRef(0);
+  const searchActive = searchText.trim().length > 0;
+
+  // Local search only: the query never leaves this phone.
+  useEffect(() => {
+    const q = searchText.trim();
+    const seq = ++searchSeq.current;
+    if (!q) {
+      setHits([]);
+      return;
+    }
+    const timer = setTimeout(() => {
+      void (async () => {
+        const [found, active, archived] = await Promise.all([
+          localDb.searchMessages(q),
+          localDb.listConversations(false),
+          localDb.listConversations(true),
+        ]);
+        if (seq !== searchSeq.current) return;
+        const names: Record<string, string> = {};
+        for (const c of [...active, ...archived]) names[c.id] = c.peerName;
+        setChatNames(names);
+        setHits(found);
+      })();
+    }, 200);
+    return () => clearTimeout(timer);
+  }, [searchText]);
 
   const loadConversations = useCallback(async () => {
     const [list, count] = await Promise.all([
@@ -116,7 +147,18 @@ export default function HomeScreen() {
         </View>
       </View>
 
-      {!showArchived ? (
+      <TextInput
+        value={searchText}
+        onChangeText={setSearchText}
+        placeholder="Search messages"
+        placeholderTextColor={colors.textMuted}
+        autoCapitalize="none"
+        autoCorrect={false}
+        returnKeyType="search"
+        style={[styles.searchBox, { color: colors.text, borderColor: colors.border, backgroundColor: colors.surface }]}
+      />
+
+      {!showArchived && !searchActive ? (
         <Pressable
           onPress={() => router.push('/starred')}
           style={[styles.archiveBanner, { backgroundColor: colors.surface, borderColor: colors.border }]}
@@ -125,7 +167,7 @@ export default function HomeScreen() {
         </Pressable>
       ) : null}
 
-      {archivedCount > 0 || showArchived ? (
+      {(archivedCount > 0 || showArchived) && !searchActive ? (
         <Pressable
           onPress={() => setShowArchived((v) => !v)}
           style={[styles.archiveBanner, { backgroundColor: colors.surface, borderColor: colors.border }]}
@@ -136,7 +178,7 @@ export default function HomeScreen() {
         </Pressable>
       ) : null}
 
-      {showNewChat && !showArchived ? (
+      {showNewChat && !showArchived && !searchActive ? (
         <View style={[styles.newChatBox, { borderColor: colors.border, backgroundColor: colors.surface }]}>
           <AppText variant="title">Start encrypted chat</AppText>
           <TextField
@@ -152,7 +194,34 @@ export default function HomeScreen() {
         </View>
       ) : null}
 
-      {conversations.length === 0 ? (
+      {searchActive ? (
+        hits.length === 0 ? (
+          <View style={styles.center}>
+            <EmptyState title="No matches" body="Search runs only on this phone, over visible text messages." />
+          </View>
+        ) : (
+          <FlatList
+            data={hits}
+            keyExtractor={(h) => h.clientId}
+            keyboardShouldPersistTaps="handled"
+            contentContainerStyle={styles.list}
+            renderItem={({ item }) => (
+              <Pressable
+                onPress={() =>
+                  router.push(`/chat/${encodeURIComponent(item.conversationId)}?msg=${encodeURIComponent(item.clientId)}`)
+                }
+                style={[styles.row, styles.hitRow, { borderBottomColor: colors.border }]}
+              >
+                <View style={styles.titleRow}>
+                  <AppText variant="label">{chatNames[item.conversationId] ?? 'Chat'}</AppText>
+                  <AppText variant="caption" muted>{` · ${formatLastSeen(item.createdAt)}`}</AppText>
+                </View>
+                <AppText numberOfLines={2}>{item.isMine === 1 ? `You: ${item.text}` : item.text}</AppText>
+              </Pressable>
+            )}
+          />
+        )
+      ) : conversations.length === 0 ? (
         <View style={styles.center}>
           <EmptyState
             title={showArchived ? 'No archived chats' : 'No chats yet'}
@@ -200,6 +269,8 @@ export default function HomeScreen() {
 }
 
 const styles = StyleSheet.create({
+  searchBox: { borderWidth: 1, borderRadius: 12, paddingHorizontal: 14, paddingVertical: 10, marginBottom: 10 },
+  hitRow: { flexDirection: 'column', alignItems: 'stretch', justifyContent: 'flex-start', gap: 4 },
   bar: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', marginBottom: 12 },
   actions: { flexDirection: 'row', gap: 8 },
   archiveBanner: { paddingVertical: 10, paddingHorizontal: 14, borderRadius: 10, borderWidth: 1, marginBottom: 10 },

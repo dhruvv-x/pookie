@@ -144,11 +144,44 @@ iOS limitation: background wake for data-only pushes is best-effort and can be
 throttled. v1 accepts this; a Notification Service Extension that decrypts
 in-extension is a later hardening step. Details of the v1 implementation are in section 17.
 
-## 11. Key verification
+## 11. Key verification (Phase 10)
 
-Safety number = SHA-512 over both users' sorted `(userId, identityKey)` lists
-(iterated), rendered as 60 digits and a QR code. The app shows a warning when
-a contact's device list or keys change.
+Safety numbers let two people check that nobody swapped the keys the server hands out. Scope: 1:1 chats.
+
+**Key set.** `K(U)` = the identity public keys (raw 32 bytes, section 2) of all ACTIVE devices of user `U`, sorted
+bytewise ascending, duplicates removed. Keys are per device (section 2), so the number covers every device of both people
+and changes when either person adds or removes a device.
+
+**Fingerprint of one user** (30 digits). `input = utf8(userId) || 0x00 || K(U)[0] || K(U)[1] || ...`.
+`h = SHA-512("pookie-v1-safety" || input)`, then `h = SHA-512(h || input)` repeated until 5200 hashes were computed in
+total. Take the first 30 bytes of `h` as six 5-byte groups; each group is read as a big-endian unsigned integer and
+reduced modulo 100000, then written as 5 digits with leading zeros.
+
+**Safety number** (60 digits). The two 30-digit strings, sorted ascending as strings, concatenated. Both people compute
+the same value. It is shown as 12 groups of 5 digits.
+
+**QR code.** Payload `pookie-sn1:` + the 60 digits. A scanner that reads a payload equal to its own number marks the
+chat as verified. A different number is shown as a mismatch and nothing is stored.
+
+**Verified state (local only).** The app stores the 60-digit number the user confirmed (`verifiedNumber`). A chat counts
+as verified only while the CURRENT number still equals it, so any key or device change drops the verification
+automatically. Nothing about verification is sent to the server or the peer.
+
+**Key-change warning.** The app keeps the peer's last seen key set in the local database (`peer_keys`). Every time it
+gets the peer's active device list (contact lookup, sending, opening the chat or the verify screen) it compares:
+- first time: stored silently (trust on first use);
+- same set: nothing;
+- different set: the new set is stored, the change is flagged, and the chat shows a banner "Safety number changed"
+  until the user opens the verify screen or dismisses it. A change is normal when the peer signs in on a new phone or
+  signs out of one; it is also what a malicious server swapping keys would look like, which is why verifying matters.
+A peer with no active device at all never overwrites the stored set.
+
+**Server.** `GET /api/users/:id/devices` (authenticated, rate limited) returns the public key material of the
+user's active devices, the same fields as contact lookup: `{ devices: [{ id, deviceId, platform, identityKey, signingKey,
+identityKeySignature }] }`. `404` for an unknown id. It is also how a client gets its OWN device keys.
+
+Limits: trust on first use means a server that lies at first contact is only caught when the two people compare
+numbers. Verification covers the keys at the time of the comparison.
 
 ## 12. What the server can see (metadata)
 
@@ -158,6 +191,7 @@ a contact's device list or keys change.
 | Message size, class (`text`/`media`/`control`) | padding is NOT implemented |
 | Group membership and roles, group epoch | needed for fan-out. Group name, description and avatar are NOT visible (section 19) |
 | Device list, platform, push token (`Device.fcmToken`), last seen | |
+| Which user's device list a client fetches | `GET /api/users/:id/devices` returns public keys only; same exposure as sending a message |
 | When a device is woken by a push (timing only) | also visible to Expo / Google (FCM) / Apple (APNs), who see the token and the constant payload, never content |
 | Email address, display name, about | email is the account identifier and the contact-discovery key (exact match only) |
 | Whether the account has a password and/or a linked Google account | password is stored only as a bcrypt hash |
@@ -169,7 +203,7 @@ a contact's device list or keys change.
 | Reports: only what the reporter chose to attach | |
 
 NOT visible: message text, media content, voice, polls, locations, reactions,
-edits, deletes, replies/quotes, forwards, stars, file names, mime types, captions.
+edits, deletes, replies/quotes, forwards, stars, file names, mime types, captions, local search queries (section 20).
 
 ## 13. Known limitations (honest list)
 
@@ -506,3 +540,42 @@ roles are visible to the server.
 - `GET /api/groups/:id/devices` returns active device public keys for all active members (used to fan out `skd` / `groupinfo` 1:1 control envelopes).
 - `message:sendGroup` `{ clientId, groupId, class: "text"|"media"|"control", payload: groupPayloadSchema, expiresInSeconds? }`: verifies active membership and `payload.senderKeyEpoch === group.senderKeyEpoch` (else `409 epoch_changed`), stores one inbox copy per active member (sender own copy only if sender has other active devices; silently skips members who blocked sender), emits `message:new` + data-only push wake.
 - `group:changed` `{ groupId, epoch, change }` emitted to current active members on membership/role/owner updates.
+
+## 20. Local search (Phase 9)
+
+Search is a local feature. No query, result or index ever leaves the device: there is no server endpoint, no
+network call and nothing in a push for it.
+
+**Index.** An FTS5 virtual table `messages_fts(text)` lives inside the same SQLCipher database file (same key, same
+at-rest protection, same "unlocked while the app runs" limit as section 13.6). Its `rowid` is the `rowid` of the
+`messages` row. Tokenizer: `unicode61 remove_diacritics 2` (case and accent insensitive).
+
+**What is indexed.** Only rows with `kind = 'text'`, `hidden = 0` and `deletedAt IS NULL`. Never indexed: `system`
+notices, media (including captions in this phase), contact, location, deleted tombstones, hidden rows. SQLite
+triggers on `messages` keep the index in sync on insert, edit, delete for everyone, delete for me, the expiry purge and
+row delete, so no app code path can forget it. A message whose timer ran out but is not purged yet is also filtered at
+query time (`expiresAt`), exactly like `listMessages` (section 18.4).
+
+**Query.** `searchMessages(query, conversationId?)` splits the input into words (letters, marks, digits; at most 8) and
+sends `"word"*` terms, ANDed, to `MATCH`. The raw input never reaches `MATCH`, so operators and quotes typed by the
+user are plain words. Results are newest first and carry the `clientId`, so the UI can jump to the message.
+
+**Fallback.** If this SQLite build has no FTS5, creating the table fails and search uses `LIKE '%word%'` with the same
+visibility rules (slower, same results). `LocalDatabase.searchMode` reports `fts` or `like`.
+
+**Rebuild.** The `meta` key `fts_v1` marks a built index. When it is missing (first run after the upgrade) the index is
+rebuilt from `messages`. A repair can call `rebuildSearchIndex()`.
+
+**Screens (Phase 9b).** Home has a search box: results come from `searchMessages(query)` across all chats (archived too),
+show the chat name, time and text, and open the chat on the matched message. Inside a chat the search button opens a bar
+with the match counter and older/newer buttons over `searchMessages(query, conversationId)`. Jumping to a match that is
+not on screen loads the rows from that message up to the newest (`listMessagesFrom`) from the local database, so the list
+stays contiguous, then scrolls to it and highlights it for a moment. Nothing is sent anywhere, and the query is kept only
+in screen state (never stored).
+
+**Known limitations.**
+1. `unicode61` treats combining marks of some scripts (for example Devanagari vowel signs) as separators, so prefix
+   search in those scripts is approximate.
+2. Scrubbed text can remain in free pages of the encrypted database file until SQLite reuses them (true for the
+   `messages` table as well). It is protected by SQLCipher, not erased.
+3. The index is a second plaintext copy of visible message text inside the encrypted database.

@@ -1,9 +1,10 @@
 import { Router } from 'express';
-import { lookupQuerySchema } from '@pookie/shared';
+import { lookupQuerySchema, objectIdSchema } from '@pookie/shared';
 import type { LookupResponse } from '@pookie/shared';
 import { getAuth, requireAuth } from '../middleware/auth';
 import { makeLimiter } from '../middleware/rateLimit';
 import type { AuthDeps } from '../services/auth';
+import { listPublicDevices } from '../services/devices';
 import { notFound } from '../utils/errors';
 
 export function createUsersRouter(deps: AuthDeps): Router {
@@ -32,6 +33,14 @@ export function createUsersRouter(deps: AuthDeps): Router {
       })),
     };
     res.json(body);
+  });
+
+  // Phase 10: public device keys of one user (safety numbers, key-change detection). Public material only.
+  const devicesLimit = makeLimiter('user-devices', 10 * 60_000, 120, (req) => `u:${getAuth(req).userId}`);
+
+  router.get('/:id/devices', devicesLimit, async (req, res) => {
+    const id = objectIdSchema.parse(req.params.id);
+    res.json({ devices: await listPublicDevices(deps, id) });
   });
 
   return router;

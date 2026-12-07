@@ -22,7 +22,7 @@ vi.mock('expo-sqlite', () => {
 });
 vi.mock('../auth/sodium', () => ({ getSodium: async () => ({ randombytes_buf: (n: number) => new Uint8Array(n) }) }));
 
-import { DELETED_TEXT, LocalDatabase, type MessageRow } from './database';
+import { DELETED_TEXT, LocalDatabase, searchTokens, type MessageRow } from './database';
 
 const kv = {
   store: new Map<string, string>([['pookie.db.key', 'ab'.repeat(32)]]),
@@ -216,3 +216,143 @@ describe('LocalDatabase Phase 7', () => {
     expect(await db.getGroupRecvChain('g1', 'dev-u2', 0)).toBeNull();
   });
 });
+
+describe('LocalDatabase Phase 9 search', () => {
+  const ids = (hits: Array<{ clientId: string }>) => hits.map((h) => h.clientId);
+
+  it('uses the FTS5 index here, matches prefixes, ignores case and accents, newest first', async () => {
+    expect(db.searchMode).toBe('fts');
+    await db.upsertIncomingMessage(msg('m1', { text: 'Caf\u00e9 plans for Sunday', createdAt: '2026-01-01T00:00:01.000Z' }));
+    await db.upsertIncomingMessage(msg('m2', { text: 'cafeteria is closed', createdAt: '2026-01-01T00:00:02.000Z' }));
+    await db.upsertIncomingMessage(msg('m3', { text: 'nothing here', createdAt: '2026-01-01T00:00:03.000Z' }));
+    expect(ids(await db.searchMessages('CAFE'))).toEqual(['m2', 'm1']);
+    expect(ids(await db.searchMessages('plans sun'))).toEqual(['m1']); // every word must match
+    expect(await db.searchMessages('zzz')).toEqual([]);
+  });
+
+  it('can be limited to one conversation', async () => {
+    const other = `${ME}:${'c'.repeat(24)}`;
+    await db.upsertIncomingMessage(msg('m1', { text: 'lunch tomorrow' }));
+    await db.upsertIncomingMessage(msg('m2', { text: 'lunch today', conversationId: other }));
+    expect(ids(await db.searchMessages('lunch')).sort()).toEqual(['m1', 'm2']);
+    expect(ids(await db.searchMessages('lunch', CONV))).toEqual(['m1']);
+  });
+
+  it('never finds system, media, hidden, deleted or expired messages', async () => {
+    await db.upsertIncomingMessage(msg('ok', { text: 'secret plan' }));
+    await db.upsertIncomingMessage(msg('sys', { text: 'secret plan', kind: 'system' }));
+    await db.upsertIncomingMessage(msg('med', { text: 'secret plan', kind: 'media' }));
+    await db.upsertIncomingMessage(msg('hid', { text: 'secret plan' }));
+    await db.upsertIncomingMessage(msg('del', { text: 'secret plan' }));
+    await db.upsertIncomingMessage(msg('exp', { text: 'secret plan', expiresAt: '2000-01-01T00:00:00.000Z' }));
+    await db.hideMessage('hid');
+    await db.applyDelete('del', '2026-01-01T00:02:00.000Z');
+    expect(ids(await db.searchMessages('secret'))).toEqual(['ok']);
+    // the purge hides the expired row; still not found afterwards
+    await db.purgeExpired(new Date().toISOString());
+    expect(ids(await db.searchMessages('secret'))).toEqual(['ok']);
+  });
+
+  it('stays in sync on edit, delete for everyone and delete for me', async () => {
+    await db.upsertIncomingMessage(msg('m1', { text: 'hello world' }));
+    expect(ids(await db.searchMessages('world'))).toEqual(['m1']);
+    await db.applyEdit('m1', 'hello planet', '2026-01-01T00:01:00.000Z');
+    expect(await db.searchMessages('world')).toEqual([]);
+    expect(ids(await db.searchMessages('planet'))).toEqual(['m1']);
+    await db.applyDelete('m1', '2026-01-01T00:02:00.000Z');
+    expect(await db.searchMessages('planet')).toEqual([]);
+    expect(await db.searchMessages('deleted')).toEqual([]); // the tombstone text is not searchable
+
+    await db.upsertIncomingMessage(msg('m2', { text: 'remove me' }));
+    expect(ids(await db.searchMessages('remove'))).toEqual(['m2']);
+    await db.hideMessage('m2');
+    expect(await db.searchMessages('remove')).toEqual([]);
+    // a re-synced copy cannot bring it back into the index
+    await db.upsertIncomingMessage(msg('m2', { text: 'remove me' }));
+    expect(await db.searchMessages('remove')).toEqual([]);
+  });
+
+  it('survives hostile queries and returns nothing for empty input', async () => {
+    await db.upsertIncomingMessage(msg('m1', { text: 'or and near hello' }));
+    for (const q of ['"', '* OR *', 'NEAR(', 'a" OR "b', '(((', 'text:', '-', '   ', '']) {
+      await expect(db.searchMessages(q)).resolves.toBeDefined();
+    }
+    expect(await db.searchMessages('   ')).toEqual([]);
+    expect(ids(await db.searchMessages('OR'))).toEqual(['m1']); // operators are plain words
+    expect(searchTokens('a"b* c-d')).toEqual(['a', 'b', 'c', 'd']);
+    expect(searchTokens('1 2 3 4 5 6 7 8 9 10')).toHaveLength(8);
+  });
+
+  it('the LIKE fallback applies the same visibility rules', async () => {
+    await db.upsertIncomingMessage(msg('ok', { text: 'Pizza night' }));
+    await db.upsertIncomingMessage(msg('sys', { text: 'pizza notice', kind: 'system' }));
+    await db.upsertIncomingMessage(msg('hid', { text: 'pizza hidden' }));
+    await db.upsertIncomingMessage(msg('exp', { text: 'pizza old', expiresAt: '2000-01-01T00:00:00.000Z' }));
+    await db.hideMessage('hid');
+    (db as unknown as { ftsReady: boolean }).ftsReady = false;
+    expect(db.searchMode).toBe('like');
+    expect(ids(await db.searchMessages('pizza'))).toEqual(['ok']);
+    expect(ids(await db.searchMessages('piz nig', CONV))).toEqual(['ok']);
+  });
+
+  it('rebuildSearchIndex restores the index from the messages table', async () => {
+    await db.upsertIncomingMessage(msg('m1', { text: 'alpha beta' }));
+    await db.upsertIncomingMessage(msg('m2', { text: 'alpha gone' }));
+    await db.hideMessage('m2');
+    const raw = await db.open();
+    await raw.execAsync('DELETE FROM messages_fts');
+    expect(await db.searchMessages('alpha')).toEqual([]);
+    await db.rebuildSearchIndex();
+    expect(ids(await db.searchMessages('alpha'))).toEqual(['m1']);
+  });
+
+  it('listMessagesFrom returns a contiguous visible range up to the newest', async () => {
+    await db.upsertIncomingMessage(msg('a', { text: 'one', createdAt: '2026-01-01T00:00:01.000Z', seq: 1 }));
+    await db.upsertIncomingMessage(msg('b', { text: 'two', createdAt: '2026-01-01T00:00:02.000Z', seq: 2 }));
+    await db.upsertIncomingMessage(msg('c', { text: 'three', createdAt: '2026-01-01T00:00:03.000Z', seq: 3 }));
+    await db.upsertIncomingMessage(msg('d', { text: 'four', createdAt: '2026-01-01T00:00:04.000Z', seq: 4 }));
+    await db.hideMessage('c');
+    expect((await db.listMessagesFrom(CONV, '2026-01-01T00:00:02.000Z')).map((m) => m.clientId)).toEqual(['b', 'd']);
+    expect(await db.listMessagesFrom(`${ME}:${'z'.repeat(24)}`, '2026-01-01T00:00:00.000Z')).toEqual([]);
+  });
+});
+
+describe('LocalDatabase Phase 10 peer keys', () => {
+  const T1 = '2026-01-01T00:00:00.000Z';
+  const T2 = '2026-01-02T00:00:00.000Z';
+
+  it('first sight is stored silently, the same set changes nothing', async () => {
+    expect(await db.observePeerKeys(PEER, ['k1', 'k2'], T1)).toBe('new');
+    expect(await db.observePeerKeys(PEER, ['k1', 'k2'], T2)).toBe('same');
+    const row = await db.getPeerKeys(PEER);
+    expect(row?.firstSeenAt).toBe(T1);
+    expect(row?.changedAt).toBeNull();
+    expect(row?.acknowledged).toBe(1);
+  });
+
+  it('a different set is flagged until acknowledged, and an empty list is ignored', async () => {
+    await db.observePeerKeys(PEER, ['k1'], T1);
+    expect(await db.observePeerKeys(PEER, [], T2)).toBe('same');
+    expect((await db.getPeerKeys(PEER))?.keySetJson).toBe(JSON.stringify(['k1']));
+    expect(await db.observePeerKeys(PEER, ['k1', 'k2'], T2)).toBe('changed');
+    const changed = await db.getPeerKeys(PEER);
+    expect(changed?.changedAt).toBe(T2);
+    expect(changed?.acknowledged).toBe(0);
+    await db.acknowledgePeerKeyChange(PEER);
+    expect((await db.getPeerKeys(PEER))?.acknowledged).toBe(1);
+  });
+
+  it('verification keeps the confirmed number, survives a change as stale data, and can be removed', async () => {
+    expect(await db.setPeerVerified(PEER, '1'.repeat(60), T1)).toBe(false); // unknown peer
+    await db.observePeerKeys(PEER, ['k1'], T1);
+    expect(await db.setPeerVerified(PEER, '1'.repeat(60), T1)).toBe(true);
+    expect((await db.getPeerKeys(PEER))?.verifiedNumber).toBe('1'.repeat(60));
+    await db.observePeerKeys(PEER, ['k9'], T2);
+    const row = await db.getPeerKeys(PEER);
+    expect(row?.verifiedNumber).toBe('1'.repeat(60)); // the screen compares it with the NEW number and shows "not verified"
+    expect(row?.acknowledged).toBe(0);
+    expect(await db.setPeerVerified(PEER, null, T2)).toBe(true);
+    expect((await db.getPeerKeys(PEER))?.verifiedNumber).toBeNull();
+  });
+});
+

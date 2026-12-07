@@ -109,6 +109,42 @@ export interface ParkedGroupMessageRow {
   expiresAt: string | null;
 }
 
+/** What the app last saw of a peer's keys (Phase 10). `verifiedNumber` is the 60-digit number the user confirmed. */
+export interface PeerKeysRow {
+  userId: string;
+  /** JSON array of the peer's sorted base64 identity keys */
+  keySetJson: string;
+  firstSeenAt: string;
+  changedAt: string | null;
+  /** 0 = a key change has not been acknowledged yet (banner shown) */
+  acknowledged: number;
+  verifiedNumber: string | null;
+  verifiedAt: string | null;
+}
+
+/** One local search result (Phase 9). */
+export interface SearchHit {
+  clientId: string;
+  conversationId: string;
+  senderId: string;
+  isMine: number;
+  text: string;
+  createdAt: string;
+  seq: number;
+}
+
+/**
+ * Turns what the user typed into a safe FTS5 query: letters/digits only, every word a quoted prefix term, all ANDed.
+ * Raw user input never reaches MATCH. Returns the words (empty = nothing to search).
+ */
+export function searchTokens(raw: string): string[] {
+  return raw
+    .normalize('NFKC')
+    .split(/[^\p{L}\p{M}\p{N}]+/u)
+    .filter((t) => t.length > 0)
+    .slice(0, 8);
+}
+
 export const DELETED_TEXT = 'This message was deleted';
 
 const DB_KEY_STORE = 'pookie.db.key';
@@ -120,6 +156,7 @@ function bytesToHex(bytes: Uint8Array): string {
 export class LocalDatabase {
   private db: SQLite.SQLiteDatabase | null = null;
   private initPromise: Promise<SQLite.SQLiteDatabase> | null = null;
+  private ftsReady = false;
 
   constructor(private readonly kv: KeyValueStore) {}
 
@@ -264,6 +301,18 @@ export class LocalDatabase {
     await db.execAsync('CREATE INDEX IF NOT EXISTS idx_messages_expires ON messages(expiresAt)').catch(() => undefined);
     await db.execAsync('CREATE INDEX IF NOT EXISTS idx_messages_starred ON messages(starred)').catch(() => undefined);
 
+    await db.execAsync(`
+      CREATE TABLE IF NOT EXISTS peer_keys (
+        userId TEXT PRIMARY KEY NOT NULL,
+        keySetJson TEXT NOT NULL,
+        firstSeenAt TEXT NOT NULL,
+        changedAt TEXT,
+        acknowledged INTEGER NOT NULL DEFAULT 1,
+        verifiedNumber TEXT,
+        verifiedAt TEXT
+      );
+    `);
+    this.ftsReady = await this.setupSearchIndex(db);
     this.db = db;
     return db;
   }
@@ -444,6 +493,18 @@ export class LocalDatabase {
     return (rows as MessageRow[]).reverse();
   }
 
+  /**
+   * Visible messages of a chat from `fromCreatedAt` (inclusive) up to the newest, oldest first. Used by search to jump to
+   * an old match: the list stays contiguous with the latest messages.
+   */
+  async listMessagesFrom(conversationId: string, fromCreatedAt: string): Promise<MessageRow[]> {
+    const db = await this.open();
+    return db.getAllAsync<MessageRow>(
+      'SELECT * FROM messages WHERE conversationId = ? AND hidden = 0 AND (expiresAt IS NULL OR expiresAt > ?) AND createdAt >= ? ORDER BY createdAt ASC, seq ASC',
+      [conversationId, new Date().toISOString(), fromCreatedAt],
+    );
+  }
+
   // ---------------------------------------------------------------- Phase 7: message actions
 
   async getMessage(clientId: string): Promise<MessageRow | null> {
@@ -594,6 +655,140 @@ export class LocalDatabase {
     const cutoff = new Date(Date.parse(nowIso) - 30 * 86_400_000).toISOString();
     await db.runAsync('DELETE FROM pending_controls WHERE createdAt < ?', [cutoff]);
     return { conversationIds: [...conversationIds], mediaPayloads };
+  }
+
+  // ---------------------------------------------------------------- Phase 9: local search
+
+  /** 'fts' when the FTS5 index is active, 'like' when this SQLite build has no FTS5 (slower fallback). */
+  get searchMode(): 'fts' | 'like' {
+    return this.ftsReady ? 'fts' : 'like';
+  }
+
+  /**
+   * Creates the FTS5 index and the triggers that keep it in sync with `messages` (insert, edit, delete for everyone,
+   * delete for me, expiry purge). Only visible plain text rows are indexed. Returns false when FTS5 is missing.
+   */
+  private async setupSearchIndex(db: SQLite.SQLiteDatabase): Promise<boolean> {
+    try {
+      await db.execAsync(
+        "CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(text, tokenize = 'unicode61 remove_diacritics 2')",
+      );
+      await db.execAsync(`
+        CREATE TRIGGER IF NOT EXISTS messages_fts_ai AFTER INSERT ON messages
+        WHEN new.kind = 'text' AND new.hidden = 0 AND new.deletedAt IS NULL
+        BEGIN
+          INSERT INTO messages_fts(rowid, text) VALUES (new.rowid, new.text);
+        END;
+        CREATE TRIGGER IF NOT EXISTS messages_fts_au AFTER UPDATE OF text, kind, hidden, deletedAt ON messages
+        BEGIN
+          DELETE FROM messages_fts WHERE rowid = old.rowid;
+          INSERT INTO messages_fts(rowid, text)
+            SELECT new.rowid, new.text WHERE new.kind = 'text' AND new.hidden = 0 AND new.deletedAt IS NULL;
+        END;
+        CREATE TRIGGER IF NOT EXISTS messages_fts_ad AFTER DELETE ON messages
+        BEGIN
+          DELETE FROM messages_fts WHERE rowid = old.rowid;
+        END;
+      `);
+      const built = await db.getFirstAsync<{ v: string }>('SELECT v FROM meta WHERE k = ?', ['fts_v1']);
+      if (!built) await this.rebuildSearchIndex(db);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  /** Drops and refills the index from `messages` (first run after the upgrade, or repair). */
+  async rebuildSearchIndex(existing?: SQLite.SQLiteDatabase): Promise<void> {
+    const db = existing ?? (await this.open());
+    await db.execAsync('DELETE FROM messages_fts');
+    await db.execAsync(
+      `INSERT INTO messages_fts(rowid, text)
+       SELECT rowid, text FROM messages WHERE kind = 'text' AND hidden = 0 AND deletedAt IS NULL`,
+    );
+    await db.runAsync('INSERT OR REPLACE INTO meta (k, v) VALUES (?, ?)', ['fts_v1', '1']);
+  }
+
+  /**
+   * Local-only search over visible text messages, newest first. Never returns hidden, deleted, system, media or
+   * expired rows. `conversationId` limits it to one chat. Nothing here touches the network.
+   */
+  async searchMessages(query: string, conversationId?: string, limit = 50): Promise<SearchHit[]> {
+    const db = await this.open();
+    const tokens = searchTokens(query);
+    if (tokens.length === 0) return [];
+    const now = new Date().toISOString();
+    const scope = conversationId ? ' AND m.conversationId = ?' : '';
+    const scopeParams = conversationId ? [conversationId] : [];
+    const cols = 'm.clientId, m.conversationId, m.senderId, m.isMine, m.text, m.createdAt, m.seq';
+    const visible = `m.hidden = 0 AND m.deletedAt IS NULL AND m.kind = 'text' AND (m.expiresAt IS NULL OR m.expiresAt > ?)`;
+    const order = 'ORDER BY m.createdAt DESC, m.seq DESC LIMIT ?';
+
+    if (this.ftsReady) {
+      try {
+        const match = tokens.map((t) => `"${t}"*`).join(' ');
+        return await db.getAllAsync<SearchHit>(
+          `SELECT ${cols} FROM messages_fts JOIN messages m ON m.rowid = messages_fts.rowid
+           WHERE messages_fts MATCH ? AND ${visible}${scope} ${order}`,
+          [match, now, ...scopeParams, limit],
+        );
+      } catch {
+        // fall through to LIKE
+      }
+    }
+    const likes = tokens.map(() => 'm.text LIKE ?').join(' AND ');
+    return await db.getAllAsync<SearchHit>(
+      `SELECT ${cols} FROM messages m WHERE ${likes} AND ${visible}${scope} ${order}`,
+      [...tokens.map((t) => `%${t}%`), now, ...scopeParams, limit],
+    );
+  }
+
+  // ---------------------------------------------------------------- Phase 10: peer keys / verification
+
+  /**
+   * Records the peer's current (sorted) identity key set. First sight is stored silently (trust on first use),
+   * a different set is stored and flagged as changed. An empty list never overwrites anything.
+   */
+  async observePeerKeys(userId: string, sortedKeys: string[], nowIso: string): Promise<'new' | 'same' | 'changed'> {
+    if (sortedKeys.length === 0) return 'same';
+    const db = await this.open();
+    const json = JSON.stringify(sortedKeys);
+    const row = await db.getFirstAsync<PeerKeysRow>('SELECT * FROM peer_keys WHERE userId = ?', [userId]);
+    if (!row) {
+      await db.runAsync(
+        'INSERT INTO peer_keys (userId, keySetJson, firstSeenAt, changedAt, acknowledged, verifiedNumber, verifiedAt) VALUES (?, ?, ?, NULL, 1, NULL, NULL)',
+        [userId, json, nowIso],
+      );
+      return 'new';
+    }
+    if (row.keySetJson === json) return 'same';
+    await db.runAsync('UPDATE peer_keys SET keySetJson = ?, changedAt = ?, acknowledged = 0 WHERE userId = ?', [
+      json,
+      nowIso,
+      userId,
+    ]);
+    return 'changed';
+  }
+
+  async getPeerKeys(userId: string): Promise<PeerKeysRow | null> {
+    const db = await this.open();
+    return db.getFirstAsync<PeerKeysRow>('SELECT * FROM peer_keys WHERE userId = ?', [userId]);
+  }
+
+  /** The user saw (or dismissed) the "safety number changed" notice. */
+  async acknowledgePeerKeyChange(userId: string): Promise<void> {
+    const db = await this.open();
+    await db.runAsync('UPDATE peer_keys SET acknowledged = 1 WHERE userId = ?', [userId]);
+  }
+
+  /** Stores the confirmed 60-digit number, or `null` to remove the verification. False when the peer is unknown. */
+  async setPeerVerified(userId: string, number: string | null, nowIso: string): Promise<boolean> {
+    const db = await this.open();
+    const res = await db.runAsync(
+      'UPDATE peer_keys SET verifiedNumber = ?, verifiedAt = ?, acknowledged = 1 WHERE userId = ?',
+      [number, number ? nowIso : null, userId],
+    );
+    return res.changes > 0;
   }
 
   // controls that arrived before their target message

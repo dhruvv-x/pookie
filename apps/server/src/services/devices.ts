@@ -1,7 +1,7 @@
 import { LIMITS } from '@pookie/shared';
-import type { RegisterDevice } from '@pookie/shared';
+import type { LookupDevice, RegisterDevice } from '@pookie/shared';
 import { AppError } from '../utils/errors';
-import type { DeviceFields, DeviceRecord, DeviceStore, RefreshStore } from '../stores/types';
+import type { DeviceFields, DeviceRecord, DeviceStore, RefreshStore, UserStore } from '../stores/types';
 import { verifyDeviceKeySignature } from './deviceKeys';
 
 export interface DeviceDeps {
@@ -65,4 +65,22 @@ async function assertRoomForDevice(deps: DeviceDeps, userId: string): Promise<vo
       'device_limit',
     );
   }
+}
+
+/** Public key material of a user's ACTIVE devices (Phase 10: safety numbers). Same fields as contact lookup. */
+export async function listPublicDevices(
+  deps: { users: UserStore; devices: DeviceStore },
+  userId: string,
+): Promise<LookupDevice[]> {
+  const user = await deps.users.findById(userId);
+  if (!user) throw new AppError(404, 'User not found', 'not_found');
+  const list = await deps.devices.listActive(user.id);
+  return list.map((d) => ({
+    id: d.id,
+    deviceId: d.deviceId,
+    platform: d.platform,
+    identityKey: d.identityKey,
+    signingKey: d.signingKey,
+    identityKeySignature: d.identityKeySignature,
+  }));
 }

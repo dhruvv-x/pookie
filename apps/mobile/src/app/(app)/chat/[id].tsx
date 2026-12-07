@@ -55,7 +55,7 @@ function tickLabel(status: MessageRow["status"]): {
 
 export default function ChatScreen() {
   const router = useRouter();
-  const { id } = useLocalSearchParams<{ id: string }>();
+  const { id, msg: jumpParam } = useLocalSearchParams<{ id: string; msg?: string }>();
   const isGroupChat = decodeURIComponent(id ?? '').startsWith('g:');
   const groupId = isGroupChat ? decodeURIComponent(id ?? '').slice(2) : '';
   const conversationId = decodeURIComponent(id ?? "");
@@ -78,6 +78,17 @@ export default function ChatScreen() {
   const [replyTarget, setReplyTarget] = useState<MessageRow | null>(null);
   const [editing, setEditing] = useState<MessageRow | null>(null);
   const inputRef = useRef<TextInput>(null);
+  const [searchOpen, setSearchOpen] = useState(false);
+  const [searchText, setSearchText] = useState("");
+  const [searchHits, setSearchHits] = useState<string[]>([]);
+  const [searchPos, setSearchPos] = useState(0);
+  const [highlightId, setHighlightId] = useState<string | null>(null);
+  const highlightTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const searchSeqRef = useRef(0);
+  const pendingJumpRef = useRef<string | null>(null);
+  const suppressAutoScrollRef = useRef(false);
+  const jumpedParamRef = useRef<string | null>(null);
+  const messagesRef = useRef<MessageRow[]>([]);
 
   const recorder = useAudioRecorder(RecordingPresets.HIGH_QUALITY);
   const typingTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -146,7 +157,9 @@ export default function ChatScreen() {
 
   useEffect(() => {
     if (messages.length > prevCountRef.current) {
-      if (nearBottom) {
+      if (suppressAutoScrollRef.current) {
+        suppressAutoScrollRef.current = false;
+      } else if (nearBottom) {
         setTimeout(() => listRef.current?.scrollToEnd({ animated: true }), 50);
       } else {
         setUnseenBelow((n) => n + (messages.length - prevCountRef.current));
@@ -154,6 +167,88 @@ export default function ChatScreen() {
     }
     prevCountRef.current = messages.length;
   }, [messages.length, nearBottom]);
+
+  messagesRef.current = messages;
+
+  const scrollToMessageId = useCallback((clientId: string) => {
+    const index = messagesRef.current.findIndex((m) => m.clientId === clientId);
+    if (index >= 0) listRef.current?.scrollToIndex({ index, animated: true, viewPosition: 0.3 });
+  }, []);
+
+  // After a jump replaced the list, scroll once the new rows are rendered.
+  useEffect(() => {
+    const target = pendingJumpRef.current;
+    if (!target || !messages.some((m) => m.clientId === target)) return;
+    pendingJumpRef.current = null;
+    const t = setTimeout(() => scrollToMessageId(target), 80);
+    return () => clearTimeout(t);
+  }, [messages, scrollToMessageId]);
+
+  /** Scrolls to a message (loading older rows from the local DB if needed) and highlights it briefly. */
+  const jumpToMessage = useCallback(
+    async (clientId: string) => {
+      setHighlightId(clientId);
+      if (highlightTimerRef.current) clearTimeout(highlightTimerRef.current);
+      highlightTimerRef.current = setTimeout(() => setHighlightId(null), 2500);
+      if (messagesRef.current.some((m) => m.clientId === clientId)) {
+        scrollToMessageId(clientId);
+        return;
+      }
+      const row = await localDb.getMessage(clientId);
+      if (!row || row.conversationId !== conversationId || row.hidden === 1) return;
+      const rows = await localDb.listMessagesFrom(conversationId, row.createdAt);
+      if (!rows.some((m) => m.clientId === clientId)) return;
+      if (rows.length > messagesRef.current.length) suppressAutoScrollRef.current = true;
+      pendingJumpRef.current = clientId;
+      setNearBottom(false);
+      setMessages(rows);
+      setHasOlder(true);
+    },
+    [conversationId, scrollToMessageId],
+  );
+
+  // Opened from the Home search: jump to the matched message once the chat has loaded.
+  useEffect(() => {
+    if (!jumpParam || !conv || jumpedParamRef.current === jumpParam) return;
+    const t = setTimeout(() => {
+      jumpedParamRef.current = jumpParam;
+      void jumpToMessage(jumpParam);
+    }, 100);
+    return () => clearTimeout(t);
+  }, [jumpParam, conv, jumpToMessage]);
+
+  // In-chat search (local only, newest match first).
+  useEffect(() => {
+    const q = searchText.trim();
+    const seq = ++searchSeqRef.current;
+    if (!searchOpen || !q) {
+      setSearchHits([]);
+      setSearchPos(0);
+      return;
+    }
+    const timer = setTimeout(() => {
+      void localDb.searchMessages(q, conversationId, 200).then((found) => {
+        if (seq !== searchSeqRef.current) return;
+        setSearchHits(found.map((h) => h.clientId));
+        setSearchPos(0);
+        if (found[0]) void jumpToMessage(found[0].clientId);
+      });
+    }, 250);
+    return () => clearTimeout(timer);
+  }, [searchText, searchOpen, conversationId, jumpToMessage]);
+
+  const stepSearch = (delta: number) => {
+    if (searchHits.length === 0) return;
+    const next = (searchPos + delta + searchHits.length) % searchHits.length;
+    setSearchPos(next);
+    void jumpToMessage(searchHits[next]!);
+  };
+
+  const closeSearch = () => {
+    setSearchOpen(false);
+    setSearchText("");
+    setHighlightId(null);
+  };
 
   const loadOlder = async () => {
     if (loadingOlder || !hasOlder || messages.length === 0) return;
@@ -431,7 +526,7 @@ export default function ChatScreen() {
               ) : null}
             </View>
           ),
-          headerRight: () => (<View style={{ flexDirection: 'row', alignItems: 'center', gap: 12 }}>{isGroupChat ? (<Pressable onPress={() => router.push('/group/' + encodeURIComponent(groupId))} hitSlop={10}><AppText variant='caption' style={{ fontWeight: '700' }}>Info</AppText></Pressable>) : null}
+          headerRight: () => (<View style={{ flexDirection: 'row', alignItems: 'center', gap: 12 }}><Pressable onPress={() => (searchOpen ? closeSearch() : setSearchOpen(true))} hitSlop={10} accessibilityLabel="Search in chat"><AppText style={{ fontSize: 18 }}>{"\u{1F50D}"}</AppText></Pressable>{isGroupChat ? (<Pressable onPress={() => router.push('/group/' + encodeURIComponent(groupId))} hitSlop={10}><AppText variant='caption' style={{ fontWeight: '700' }}>Info</AppText></Pressable>) : null}
             <Pressable onPress={handleTimerMenu} hitSlop={10} accessibilityLabel="Disappearing messages">
               <AppText style={{ fontSize: 20 }}>{conv && conv.disappearSeconds > 0 ? "\u23F3" : "\u23F1\uFE0F"}</AppText>
             </Pressable></View>
@@ -439,9 +534,38 @@ export default function ChatScreen() {
         }}
       />
 
+      {searchOpen ? (
+        <View style={[styles.searchBar, { backgroundColor: colors.surface, borderBottomColor: colors.border }]}>
+          <TextInput
+            value={searchText}
+            onChangeText={setSearchText}
+            placeholder="Search in this chat"
+            placeholderTextColor={colors.textMuted}
+            autoFocus
+            autoCapitalize="none"
+            autoCorrect={false}
+            returnKeyType="search"
+            style={[styles.searchInput, { color: colors.text, borderColor: colors.border }]}
+          />
+          <AppText variant="caption" muted>
+            {searchText.trim() ? (searchHits.length > 0 ? `${searchPos + 1}/${searchHits.length}` : "0") : ""}
+          </AppText>
+          <Pressable onPress={() => stepSearch(1)} hitSlop={8} accessibilityLabel="Older match">
+            <AppText variant="label">{"\u2191"}</AppText>
+          </Pressable>
+          <Pressable onPress={() => stepSearch(-1)} hitSlop={8} accessibilityLabel="Newer match">
+            <AppText variant="label">{"\u2193"}</AppText>
+          </Pressable>
+          <Pressable onPress={closeSearch} hitSlop={8} accessibilityLabel="Close search">
+            <AppText variant="label">{"\u2715"}</AppText>
+          </Pressable>
+        </View>
+      ) : null}
+
       <FlatList
         ref={listRef}
         data={messages}
+        extraData={highlightId}
         keyExtractor={(item) => item.clientId}
         contentContainerStyle={styles.messagesList}
         onScroll={handleScroll}
@@ -462,11 +586,17 @@ export default function ChatScreen() {
             </Pressable>
           ) : null
         }
-        onScrollToIndexFailed={() => undefined}
+        onScrollToIndexFailed={(info) => {
+          listRef.current?.scrollToOffset({ offset: info.averageItemLength * info.index, animated: false });
+          setTimeout(() => {
+            listRef.current?.scrollToIndex({ index: info.index, animated: true, viewPosition: 0.3 });
+          }, 100);
+        }}
         renderItem={({ item }) => {
           const mine = item.isMine === 1;
           const deleted = item.deletedAt != null || item.kind === "deleted";
           return (
+            <View style={highlightId === item.clientId ? [styles.highlight, { backgroundColor: colors.accentSoft }] : undefined}>
             <MessageBubble
               row={item}
               mine={mine}
@@ -483,6 +613,7 @@ export default function ChatScreen() {
               onQuotePress={scrollToQuoted}
               onReactionPress={(emoji) => void toggleReaction(item, emoji)}
             />
+            </View>
           );
         }}
       />
@@ -618,6 +749,9 @@ export default function ChatScreen() {
 const styles = StyleSheet.create({
   container: { flex: 1 },
   messagesList: { padding: 16, gap: 8 },
+  searchBar: { flexDirection: "row", alignItems: "center", gap: 12, paddingHorizontal: 12, paddingVertical: 8, borderBottomWidth: StyleSheet.hairlineWidth },
+  searchInput: { flex: 1, height: 38, borderWidth: 1, borderRadius: 19, paddingHorizontal: 14 },
+  highlight: { borderRadius: 14, marginHorizontal: -6, paddingHorizontal: 6, paddingVertical: 2 },
   olderBtn: {
     alignSelf: "center",
     paddingVertical: 6,
