@@ -111,6 +111,7 @@ export default function HomeScreen() {
               }}
             />
           ) : null}
+          {!showArchived ? <Button title="Group" variant="secondary" onPress={() => router.push('/new-group')} /> : null}
           <Button title="Settings" variant="secondary" onPress={() => router.push('/settings')} />
         </View>
       </View>

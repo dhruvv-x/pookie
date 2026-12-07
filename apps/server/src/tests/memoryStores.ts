@@ -1,7 +1,11 @@
 import { randomUUID } from 'node:crypto';
 import { AppError } from '../utils/errors';
+import type { GroupRole } from '@pookie/shared';
 import type {
   DeviceFields,
+  GroupMemberRecord,
+  GroupRecord,
+  GroupStore,
   DeviceRecord,
   DeviceStore,
   NewUser,
@@ -147,4 +151,98 @@ export class MemoryRefreshStore implements RefreshStore {
   async revokeUser(userId: string, now: Date) {
     for (const r of this.tokens.values()) if (r.userId === userId && !r.revokedAt) r.revokedAt = now;
   }
+}
+
+export class MemoryGroupStore implements GroupStore {
+readonly groups = new Map<string, GroupRecord & { deletedAt?: Date }>();
+readonly members = new Map<string, GroupMemberRecord>();
+private key(groupId: string, userId: string): string {
+return groupId + ':' + userId;
+}
+async create(ownerId: string, memberIds: string[], now: Date) {
+const id = randomUUID().replace(/-/g, '').slice(0, 24);
+const uniqueOthers = [...new Set(memberIds.filter((u) => u !== ownerId))];
+const group: GroupRecord = {
+id,
+createdBy: ownerId,
+memberCount: 1 + uniqueOthers.length,
+senderKeyEpoch: 0,
+disappearingSeconds: 0,
+};
+this.groups.set(id, { ...group });
+const created: GroupMemberRecord[] = [
+{ groupId: id, userId: ownerId, role: 'owner', addedBy: ownerId, joinedAt: now },
+...uniqueOthers.map((u) => ({ groupId: id, userId: u, role: 'member' as const, addedBy: ownerId, joinedAt: now })),
+];
+for (const m of created) this.members.set(this.key(id, m.userId), { ...m });
+return { group: { ...group }, members: created.map((m) => ({ ...m })) };
+}
+async findById(groupId: string) {
+const g = this.groups.get(groupId);
+if (!g || g.deletedAt) return null;
+return { id: g.id, createdBy: g.createdBy, memberCount: g.memberCount, senderKeyEpoch: g.senderKeyEpoch, disappearingSeconds: g.disappearingSeconds };
+}
+async listForUser(userId: string) {
+const out: GroupRecord[] = [];
+for (const m of this.members.values()) {
+if (m.userId === userId && !m.removedAt) {
+const g = await this.findById(m.groupId);
+if (g) out.push(g);
+}
+}
+return out;
+}
+async listActiveMembers(groupId: string) {
+return [...this.members.values()]
+.filter((m) => m.groupId === groupId && !m.removedAt)
+.map((m) => ({ ...m }));
+}
+async findActiveMember(groupId: string, userId: string) {
+const m = this.members.get(this.key(groupId, userId));
+return m && !m.removedAt ? { ...m } : null;
+}
+async addMembers(groupId: string, actorId: string, userIds: string[], now: Date) {
+const g = this.groups.get(groupId);
+if (!g || g.deletedAt) throw new AppError(404, 'Group not found', 'not_found');
+const added: GroupMemberRecord[] = [];
+for (const uid of [...new Set(userIds)]) {
+const existing = this.members.get(this.key(groupId, uid));
+if (existing && !existing.removedAt) continue;
+const rec: GroupMemberRecord = { groupId, userId: uid, role: 'member', addedBy: actorId, joinedAt: now };
+this.members.set(this.key(groupId, uid), rec);
+added.push({ ...rec });
+}
+const active = await this.listActiveMembers(groupId);
+g.memberCount = active.length;
+return { group: { id: g.id, createdBy: g.createdBy, memberCount: g.memberCount, senderKeyEpoch: g.senderKeyEpoch, disappearingSeconds: g.disappearingSeconds }, added };
+}
+async removeMemberAndBumpEpoch(groupId: string, targetUserId: string, nextOwnerId: string | null, now: Date) {
+const g = this.groups.get(groupId);
+if (!g || g.deletedAt) throw new AppError(404, 'Group not found', 'not_found');
+const m = this.members.get(this.key(groupId, targetUserId));
+if (m && !m.removedAt) m.removedAt = now;
+if (nextOwnerId) {
+const next = this.members.get(this.key(groupId, nextOwnerId));
+if (next && !next.removedAt) next.role = 'owner';
+}
+const active = await this.listActiveMembers(groupId);
+g.memberCount = active.length;
+g.senderKeyEpoch += 1;
+if (active.length === 0) g.deletedAt = now;
+return { group: { id: g.id, createdBy: g.createdBy, memberCount: g.memberCount, senderKeyEpoch: g.senderKeyEpoch, disappearingSeconds: g.disappearingSeconds } };
+}
+async setMemberRole(groupId: string, targetUserId: string, role: GroupRole) {
+const m = this.members.get(this.key(groupId, targetUserId));
+if (!m || m.removedAt) return null;
+m.role = role;
+return { ...m };
+}
+async transferOwnership(groupId: string, oldOwnerId: string, newOwnerId: string) {
+const oldM = this.members.get(this.key(groupId, oldOwnerId));
+const newM = this.members.get(this.key(groupId, newOwnerId));
+if (!oldM || oldM.removedAt || !newM || newM.removedAt) return false;
+oldM.role = 'admin';
+newM.role = 'owner';
+return true;
+}
 }

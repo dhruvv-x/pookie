@@ -5,6 +5,7 @@ import type { RealtimeDeps } from '../realtime/sockets';
 import { emitSessionRevoked } from '../realtime/sessionEvents';
 import {
   createMongoDeviceStore,
+  createMongoGroupStore,
   createMongoMessageStore,
   createMongoRefreshStore,
   createMongoUserStore,
@@ -42,6 +43,7 @@ export function buildRealtimeDeps(auth: AuthDeps): RealtimeDeps {
     authn: { devices: auth.devices, tokens: auth.tokens },
     messaging: {
       messages: createMongoMessageStore(),
+      groups: createMongoGroupStore(),
       devices: auth.devices,
       users: auth.users,
       push: createExpoPushSender({

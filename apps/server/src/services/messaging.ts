@@ -3,6 +3,8 @@ import type { z } from 'zod';
 import {
   ackDeliveredSchema,
   directConversationId,
+  groupConversationId,
+  sendGroupMessageSchema,
   markReadSchema,
   sendDirectMessageSchema,
   syncRequestSchema,
@@ -11,12 +13,13 @@ import {
 import type { WireMessage } from '@pookie/shared';
 import type { Notifier } from '../realtime/notifier';
 import type { PushSender } from './push';
-import type { DeviceStore, MessageStore, StatusChange, UserStore } from '../stores/types';
+import type { DeviceStore, GroupStore, MessageStore, StatusChange, UserStore } from '../stores/types';
 import { AppError, badRequest } from '../utils/errors';
 import type { AuthContext } from './authn';
 
 export interface MessagingDeps {
   messages: MessageStore;
+  groups?: GroupStore;
   devices: DeviceStore;
   users: UserStore;
   notifier: Notifier;
@@ -160,3 +163,76 @@ export async function sendTyping(deps: MessagingDeps, ctx: AuthContext, raw: unk
   if (await deps.messages.isBlocked(to, ctx.userId)) return;
   deps.notifier.typing(to, { from: ctx.userId, isTyping });
 }
+
+export async function sendGroup(deps: MessagingDeps, ctx: AuthContext, raw: unknown): Promise<SendResult> {
+if (!deps.groups) throw new AppError(500, 'Group store unavailable', 'internal');
+const msg = parse(sendGroupMessageSchema, raw);
+if (msg.payload.ciphertext.length > MAX_TOTAL_CIPHERTEXT) {
+throw new AppError(413, 'Message too large', 'too_large');
+}
+const sender = await deps.devices.findActiveById(ctx.deviceDbId);
+if (!sender || sender.userId !== ctx.userId) throw new AppError(401, 'Session ended', 'session_revoked');
+const group = await deps.groups.findById(msg.groupId);
+if (!group) throw new AppError(404, 'Group not found', 'group_not_found');
+const members = await deps.groups.listActiveMembers(group.id);
+if (!members.some((m) => m.userId === ctx.userId)) {
+throw new AppError(403, 'Not a group member', 'forbidden');
+}
+if (msg.payload.senderKeyEpoch !== group.senderKeyEpoch) {
+throw new AppError(409, 'Sender key epoch changed', 'epoch_changed');
+}
+const now = clock(deps);
+const retentionMs = deps.retentionDays * 86_400_000;
+const effectiveSec = msg.expiresInSeconds ?? (group.disappearingSeconds > 0 ? group.disappearingSeconds : undefined);
+const ttlMs = effectiveSec ? Math.min(retentionMs, effectiveSec * 1000) : retentionMs;
+const expiresAt = new Date(now.getTime() + ttlMs);
+const conversationId = groupConversationId(group.id);
+const logicalId = randomUUID();
+const senderOtherDevices = (await deps.devices.listActive(ctx.userId)).filter((d) => d.deviceId !== sender.deviceId);
+let ownSeq = 0;
+let sharedMessageId: string = logicalId;
+for (const m of members) {
+if (m.userId === ctx.userId) {
+if (senderOtherDevices.length === 0) continue;
+const mine = await deps.messages.addCopy({
+owner: ctx.userId,
+messageId: sharedMessageId,
+sender: ctx.userId,
+senderDevice: sender.deviceId,
+conversationId,
+kind: 'group',
+class: msg.class,
+clientId: msg.clientId,
+groupPayload: msg.payload,
+expiresAt,
+});
+sharedMessageId = mine.message.messageId;
+ownSeq = mine.message.seq;
+if (mine.created) {
+deps.notifier.newMessage(ctx.userId, mine.message, ctx.deviceDbId);
+deps.push?.wake(ctx.userId, ctx.deviceDbId);
+}
+continue;
+}
+if (await deps.messages.isBlocked(m.userId, ctx.userId)) continue;
+const copy = await deps.messages.addCopy({
+owner: m.userId,
+messageId: sharedMessageId,
+sender: ctx.userId,
+senderDevice: sender.deviceId,
+conversationId,
+kind: 'group',
+class: msg.class,
+clientId: msg.clientId,
+groupPayload: msg.payload,
+expiresAt,
+});
+sharedMessageId = copy.message.messageId;
+if (copy.created) {
+deps.notifier.newMessage(m.userId, copy.message);
+deps.push?.wake(m.userId);
+}
+}
+return { messageId: sharedMessageId, seq: ownSeq };
+}
+

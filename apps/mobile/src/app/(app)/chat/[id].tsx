@@ -1,4 +1,4 @@
-import { Stack, useLocalSearchParams } from "expo-router";
+import { Stack, useLocalSearchParams, useRouter } from "expo-router";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Alert,
@@ -54,7 +54,10 @@ function tickLabel(status: MessageRow["status"]): {
 }
 
 export default function ChatScreen() {
+  const router = useRouter();
   const { id } = useLocalSearchParams<{ id: string }>();
+  const isGroupChat = decodeURIComponent(id ?? '').startsWith('g:');
+  const groupId = isGroupChat ? decodeURIComponent(id ?? '').slice(2) : '';
   const conversationId = decodeURIComponent(id ?? "");
   const { colors } = useTheme();
   const [conv, setConv] = useState<ConversationRow | null>(null);
@@ -216,14 +219,7 @@ export default function ChatScreen() {
     setReplyTarget(null);
     setNearBottom(true);
     try {
-      await chatService.sendDirectText({
-        conversationId,
-        peerUserId: conv.peerUserId,
-        peerEmail: conv.peerEmail || undefined,
-        peerName: conv.peerName,
-        text,
-        replyTo: replyTo ?? undefined,
-      });
+      if (isGroupChat) { await chatService.sendGroupPayload(groupId, { v: 1, type: 'text', text: text.trim(), ...(replyTo ? { replyTo } : {}), ...(conv.disappearSeconds > 0 ? { ttl: conv.disappearSeconds as 86400 | 604800 } : {}) }); } else { await chatService.sendDirectText({ conversationId, peerUserId: conv.peerUserId, peerEmail: conv.peerEmail || undefined, peerName: conv.peerName, text, replyTo: replyTo ?? undefined }); }
     } catch (err) {
       setSendError(describeError(err));
     }
@@ -435,10 +431,10 @@ export default function ChatScreen() {
               ) : null}
             </View>
           ),
-          headerRight: () => (
+          headerRight: () => (<View style={{ flexDirection: 'row', alignItems: 'center', gap: 12 }}>{isGroupChat ? (<Pressable onPress={() => router.push('/group/' + encodeURIComponent(groupId))} hitSlop={10}><AppText variant='caption' style={{ fontWeight: '700' }}>Info</AppText></Pressable>) : null}
             <Pressable onPress={handleTimerMenu} hitSlop={10} accessibilityLabel="Disappearing messages">
               <AppText style={{ fontSize: 20 }}>{conv && conv.disappearSeconds > 0 ? "\u23F3" : "\u23F1\uFE0F"}</AppText>
-            </Pressable>
+            </Pressable></View>
           ),
         }}
       />

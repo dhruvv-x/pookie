@@ -78,8 +78,11 @@ describe('other models', () => {
     expect(err?.errors.size).toBeDefined();
   });
 
-  it('Group requires a name', () => {
-    expect(new Group({ createdBy: oid() }).validateSync()?.errors.name).toBeDefined();
+  it('Group stays blind (no name field) and starts at senderKeyEpoch 0', () => {
+    const g = new Group({ createdBy: oid() });
+    expect(g.validateSync()).toBeUndefined();
+    expect(g.senderKeyEpoch).toBe(0);
+    expect((g as unknown as Record<string, unknown>)['name']).toBeUndefined();
   });
 
   it('ScheduledMessage defaults to pending', () => {

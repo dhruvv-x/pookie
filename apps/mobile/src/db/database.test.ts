@@ -198,4 +198,21 @@ describe('LocalDatabase Phase 7', () => {
     await db.hideMessage('mine');
     expect(await db.listPendingOutbox()).toHaveLength(0);
   });
+  it('stores groups, sender/receiver chains, parked messages, and clears stale epochs', async () => {
+    const db = new LocalDatabase(kv);
+    await db.upsertGroup({ id: 'g1', name: 'Crew', role: 'owner', senderKeyEpoch: 0, memberCount: 2 });
+    await db.replaceGroupMembers('g1', [{ groupId: 'g1', userId: 'u1', role: 'owner', joinedAt: '2026-01-01T00:00:00Z' }, { groupId: 'g1', userId: 'u2', role: 'member', joinedAt: '2026-01-01T00:00:00Z' }]);
+    expect((await db.getGroup('g1'))?.name).toBe('Crew');
+    expect(await db.getGroupMemberRole('g1', 'u1')).toBe('owner');
+    await db.saveGroupSendChain({ groupId: 'g1', epoch: 0, chainIndex: 2, chainKeyB64: 'A'.repeat(43) + '=' });
+    expect((await db.getGroupSendChain('g1'))?.chainIndex).toBe(2);
+    await db.saveGroupRecvChain({ groupId: 'g1', senderDeviceId: 'dev-u2', epoch: 0, nextIndex: 0, chainKeyB64: 'B'.repeat(43) + '=', skippedJson: '{}' });
+    expect((await db.getGroupRecvChain('g1', 'dev-u2', 0))?.nextIndex).toBe(0);
+    await db.parkGroupMessage({ clientId: 'parked-1', messageId: 'm-1', seq: 10, groupId: 'g1', senderId: 'u2', senderDeviceId: 'dev-u2', msgClass: 'text', payloadJson: '{}', createdAt: '2026-01-01T00:01:00Z', expiresAt: null });
+    expect(await db.takeParkedGroupMessages('g1', 'dev-u2')).toHaveLength(1);
+    expect(await db.takeParkedGroupMessages('g1', 'dev-u2')).toHaveLength(0);
+    await db.deleteStaleGroupChains('g1', 1);
+    expect(await db.getGroupSendChain('g1')).toBeNull();
+    expect(await db.getGroupRecvChain('g1', 'dev-u2', 0)).toBeNull();
+  });
 });

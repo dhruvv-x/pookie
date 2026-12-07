@@ -1,10 +1,7 @@
 import { Schema, model } from 'mongoose';
-import { LIMITS } from '@pookie/shared';
 
 const groupSchema = new Schema(
   {
-    name: { type: String, required: true, trim: true, maxlength: LIMITS.maxGroupNameLength },
-    description: { type: String, trim: true, maxlength: 500, default: '' },
     avatarMediaId: { type: Schema.Types.ObjectId, ref: 'Media' },
     createdBy: { type: Schema.Types.ObjectId, ref: 'User', required: true },
     memberCount: { type: Number, default: 0 },

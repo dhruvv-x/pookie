@@ -1,3 +1,7 @@
+import { Group } from '../models/Group';
+import { GroupMember } from '../models/GroupMember';
+import type { GroupMemberRecord, GroupRecord, GroupStore } from './types';
+import { notFound } from '../utils/errors';
 import { Types } from 'mongoose';
 import { Block, Device, Message, RefreshToken, User, nextInboxSeq } from '../models';
 import { AppError } from '../utils/errors';
@@ -322,9 +326,10 @@ export function createMongoMessageStore(): MessageStore {
           messageId: copy.messageId,
           senderDevice: copy.senderDevice,
           conversationId: copy.conversationId,
-          kind: 'direct',
+          kind: copy.kind ?? 'direct',
           class: copy.class,
-          envelopes: copy.envelopes,
+          ...(copy.envelopes ? { envelopes: copy.envelopes } : {}),
+          ...(copy.groupPayload ? { groupPayload: copy.groupPayload } : {}),
           ...(copy.expiresAt ? { expiresAt: copy.expiresAt } : {}),
         });
         return { message: toWire(doc.toObject() as unknown as MessageLean), created: true };
@@ -380,6 +385,160 @@ export function createMongoMessageStore(): MessageStore {
 
     async isBlocked(blocker, blocked) {
       return (await Block.exists({ blocker: oid(blocker), blocked: oid(blocked) })) !== null;
+    },
+  };
+}
+
+// ---------------- groups ----------------
+interface GroupLean {
+  _id: Types.ObjectId;
+  createdBy: Types.ObjectId;
+  memberCount: number;
+  senderKeyEpoch: number;
+  disappearingSeconds: number;
+}
+
+interface GroupMemberLean {
+  group: Types.ObjectId;
+  user: Types.ObjectId;
+  role: GroupMemberRecord['role'];
+  addedBy?: Types.ObjectId;
+  joinedAt: Date;
+  removedAt?: Date;
+}
+
+const toGroup = (g: GroupLean): GroupRecord => ({
+  id: g._id.toHexString(),
+  createdBy: g.createdBy.toHexString(),
+  memberCount: g.memberCount,
+  senderKeyEpoch: g.senderKeyEpoch,
+  disappearingSeconds: g.disappearingSeconds,
+});
+
+const toMember = (m: GroupMemberLean): GroupMemberRecord => ({
+  groupId: m.group.toHexString(),
+  userId: m.user.toHexString(),
+  role: m.role,
+  ...(m.addedBy ? { addedBy: m.addedBy.toHexString() } : {}),
+  joinedAt: m.joinedAt,
+  ...(m.removedAt ? { removedAt: m.removedAt } : {}),
+});
+
+export function createMongoGroupStore(): GroupStore {
+  return {
+    async create(ownerId, memberIds, now) {
+      const uniqueOthers = [...new Set(memberIds.filter((id) => id !== ownerId))];
+      const total = 1 + uniqueOthers.length;
+      const doc = await Group.create({
+        createdBy: oid(ownerId),
+        memberCount: total,
+        senderKeyEpoch: 0,
+      });
+      const rows = [
+        { group: doc._id, user: oid(ownerId), role: 'owner' as const, addedBy: oid(ownerId), joinedAt: now },
+        ...uniqueOthers.map((u) => ({ group: doc._id, user: oid(u), role: 'member' as const, addedBy: oid(ownerId), joinedAt: now })),
+      ];
+      const created = await GroupMember.insertMany(rows);
+      return {
+        group: toGroup(doc.toObject() as unknown as GroupLean),
+        members: created.map((c) => toMember(c.toObject() as unknown as GroupMemberLean)),
+      };
+    },
+
+    async findById(groupId) {
+      const doc = await Group.findOne({ _id: oid(groupId), deletedAt: { $exists: false } }).lean<GroupLean>();
+      return doc ? toGroup(doc) : null;
+    },
+
+    async listForUser(userId) {
+      const memberships = await GroupMember.find({ user: oid(userId), removedAt: { $exists: false } }).lean<GroupMemberLean[]>();
+      if (memberships.length === 0) return [];
+      const groups = await Group.find({
+        _id: { $in: memberships.map((m) => m.group) },
+        deletedAt: { $exists: false },
+      }).lean<GroupLean[]>();
+      return groups.map(toGroup);
+    },
+
+    async listActiveMembers(groupId) {
+      const docs = await GroupMember.find({ group: oid(groupId), removedAt: { $exists: false } }).lean<GroupMemberLean[]>();
+      return docs.map(toMember);
+    },
+
+    async findActiveMember(groupId, userId) {
+      const doc = await GroupMember.findOne({
+        group: oid(groupId),
+        user: oid(userId),
+        removedAt: { $exists: false },
+      }).lean<GroupMemberLean>();
+      return doc ? toMember(doc) : null;
+    },
+
+    async addMembers(groupId, actorId, userIds, now) {
+      const added: GroupMemberRecord[] = [];
+      for (const uid of [...new Set(userIds)]) {
+        const existing = await GroupMember.findOne({ group: oid(groupId), user: oid(uid) }).lean<GroupMemberLean>();
+        if (existing && !existing.removedAt) continue;
+        const doc = await GroupMember.findOneAndUpdate(
+          { group: oid(groupId), user: oid(uid) },
+          { $set: { role: 'member', addedBy: oid(actorId), joinedAt: now }, $unset: { removedAt: 1 } },
+          { upsert: true, new: true },
+        ).lean<GroupMemberLean>();
+        if (doc) added.push(toMember(doc));
+      }
+      const count = await GroupMember.countDocuments({ group: oid(groupId), removedAt: { $exists: false } });
+      const grp = await Group.findByIdAndUpdate(
+        oid(groupId),
+        { $set: { memberCount: count } },
+        { new: true },
+      ).lean<GroupLean>();
+      if (!grp) throw notFound('Group not found');
+      return { group: toGroup(grp), added };
+    },
+
+    async removeMemberAndBumpEpoch(groupId, targetUserId, nextOwnerId, now) {
+      await GroupMember.updateOne(
+        { group: oid(groupId), user: oid(targetUserId), removedAt: { $exists: false } },
+        { $set: { removedAt: now } },
+      );
+      if (nextOwnerId) {
+        await GroupMember.updateOne(
+          { group: oid(groupId), user: oid(nextOwnerId), removedAt: { $exists: false } },
+          { $set: { role: 'owner' } },
+        );
+      }
+      const count = await GroupMember.countDocuments({ group: oid(groupId), removedAt: { $exists: false } });
+      const grp = await Group.findByIdAndUpdate(
+        oid(groupId),
+        {
+          $inc: { senderKeyEpoch: 1 },
+          $set: { memberCount: count, ...(count === 0 ? { deletedAt: now } : {}) },
+        },
+        { new: true },
+      ).lean<GroupLean>();
+      if (!grp) throw notFound('Group not found');
+      return { group: toGroup(grp) };
+    },
+
+    async setMemberRole(groupId, targetUserId, role) {
+      const doc = await GroupMember.findOneAndUpdate(
+        { group: oid(groupId), user: oid(targetUserId), removedAt: { $exists: false } },
+        { $set: { role } },
+        { new: true },
+      ).lean<GroupMemberLean>();
+      return doc ? toMember(doc) : null;
+    },
+
+    async transferOwnership(groupId, oldOwnerId, newOwnerId) {
+      const target = await GroupMember.findOne({
+        group: oid(groupId),
+        user: oid(newOwnerId),
+        removedAt: { $exists: false },
+      }).lean<GroupMemberLean>();
+      if (!target) return false;
+      await GroupMember.updateOne({ group: oid(groupId), user: oid(oldOwnerId) }, { $set: { role: 'admin' } });
+      await GroupMember.updateOne({ group: oid(groupId), user: oid(newOwnerId) }, { $set: { role: 'owner' } });
+      return true;
     },
   };
 }

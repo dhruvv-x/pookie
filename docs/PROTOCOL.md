@@ -495,3 +495,14 @@ Blocked users: a member who blocked the sender simply does not receive it (the s
 chain key before it is ratcheted (they can read forward messages of that epoch until the next rotation).
 Only removals rotate the epoch automatically; there is no periodic rotation yet. Group membership and
 roles are visible to the server.
+
+**Group REST & Socket API (Phase 8b).**
+- `POST /api/groups` `{ memberIds }` (caller becomes `owner`, active non-blocked users only, max 256 total, `senderKeyEpoch = 0`).
+- `GET /api/groups` lists active groups for caller (`GroupSummary[]`); `GET /api/groups/:id` returns one `GroupSummary` (active members only).
+- `POST /api/groups/:id/members` `{ userIds }` (`owner`/`admin` only; skips blocked users without leaking block status; keeps current epoch).
+- `DELETE /api/groups/:id/members/:userId` (admin/owner removes target per role rules, or `userId === self` leaves; atomically increments `senderKeyEpoch` and promotes `nextOwnerOnLeave` if owner left).
+- `PATCH /api/groups/:id/members/:userId` `{ role }` (`owner` only; promotes/demotes `admin` <-> `member`).
+- `POST /api/groups/:id/transfer-owner` `{ userId }` (`owner` only; demotes old owner to `admin`).
+- `GET /api/groups/:id/devices` returns active device public keys for all active members (used to fan out `skd` / `groupinfo` 1:1 control envelopes).
+- `message:sendGroup` `{ clientId, groupId, class: "text"|"media"|"control", payload: groupPayloadSchema, expiresInSeconds? }`: verifies active membership and `payload.senderKeyEpoch === group.senderKeyEpoch` (else `409 epoch_changed`), stores one inbox copy per active member (sender own copy only if sender has other active devices; silently skips members who blocked sender), emits `message:new` + data-only push wake.
+- `group:changed` `{ groupId, epoch, change }` emitted to current active members on membership/role/owner updates.

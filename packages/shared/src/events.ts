@@ -40,5 +40,10 @@ export interface ServerToClientEvents {
   typing: (p: { from: string; isTyping: boolean }) => void;
   /** only emitted for users who share a chat with you and allow it */
   'presence:update': (p: { userId: string; online: boolean; lastSeen?: string }) => void;
+  'group:changed': (p: {
+    groupId: string;
+    epoch: number;
+    change: 'created' | 'member_added' | 'member_removed' | 'role_changed' | 'owner_transferred';
+  }) => void;
   'session:revoked': (p: { reason: 'logout' | 'logout_all' | 'token_reuse' }) => void;
 }

@@ -1,4 +1,4 @@
-import type { DeliveryStatus, Envelope, MessageClass, RegisterDevice, WireMessage } from '@pookie/shared';
+import type { DeliveryStatus, Envelope, GroupPayload, GroupRole, MessageClass, RegisterDevice, WireMessage } from '@pookie/shared';
 
 export interface UserRecord {
   id: string;
@@ -109,7 +109,9 @@ export interface NewCopy {
   conversationId: string;
   class: MessageClass;
   clientId: string;
-  envelopes: Envelope[];
+  kind?: 'direct' | 'group';
+  envelopes?: Envelope[];
+  groupPayload?: GroupPayload;
   expiresAt?: Date;
 }
 
@@ -135,4 +137,33 @@ export interface MessageStore {
   markRead(owner: string, conversationId: string, upToSeq: number, now: Date): Promise<StatusChange[]>;
   /** true when `blocker` has blocked `blocked` */
   isBlocked(blocker: string, blocked: string): Promise<boolean>;
+}
+
+export interface GroupRecord {
+  id: string;
+  createdBy: string;
+  memberCount: number;
+  senderKeyEpoch: number;
+  disappearingSeconds: number;
+}
+
+export interface GroupMemberRecord {
+  groupId: string;
+  userId: string;
+  role: GroupRole;
+  addedBy?: string;
+  joinedAt: Date;
+  removedAt?: Date;
+}
+
+export interface GroupStore {
+  create(ownerId: string, memberIds: string[], now: Date): Promise<{ group: GroupRecord; members: GroupMemberRecord[] }>;
+  findById(groupId: string): Promise<GroupRecord | null>;
+  listForUser(userId: string): Promise<GroupRecord[]>;
+  listActiveMembers(groupId: string): Promise<GroupMemberRecord[]>;
+  findActiveMember(groupId: string, userId: string): Promise<GroupMemberRecord | null>;
+  addMembers(groupId: string, actorId: string, userIds: string[], now: Date): Promise<{ group: GroupRecord; added: GroupMemberRecord[] }>;
+  removeMemberAndBumpEpoch(groupId: string, targetUserId: string, nextOwnerId: string | null, now: Date): Promise<{ group: GroupRecord }>;
+  setMemberRole(groupId: string, targetUserId: string, role: GroupRole): Promise<GroupMemberRecord | null>;
+  transferOwnership(groupId: string, oldOwnerId: string, newOwnerId: string): Promise<boolean>;
 }

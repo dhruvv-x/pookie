@@ -2,7 +2,7 @@ import type { Ack } from '@pookie/shared';
 import { logger } from '../config/logger';
 import type { AuthContext } from '../services/authn';
 import type { MessagingDeps } from '../services/messaging';
-import { ackDelivered, markRead, sendDirect, sendTyping, syncMessages } from '../services/messaging';
+import { ackDelivered, markRead, sendDirect, sendGroup, sendTyping, syncMessages } from '../services/messaging';
 import { AppError } from '../utils/errors';
 import type { EventLimiter } from './limiter';
 
@@ -15,6 +15,7 @@ export interface SocketLike {
 /** Per-minute limits. Typing and receipts are dropped silently, sends and syncs get `rate_limited`. */
 export const SOCKET_LIMITS = {
   'message:sendDirect': { limit: 60, windowMs: 60_000 },
+  'message:sendGroup': { limit: 60, windowMs: 60_000 },
   'sync:request': { limit: 30, windowMs: 60_000 },
   'message:delivered': { limit: 120, windowMs: 60_000 },
   'message:read': { limit: 120, windowMs: 60_000 },
@@ -51,6 +52,7 @@ export function registerHandlers(socket: SocketLike, deps: MessagingDeps, limite
   };
 
   handle('message:sendDirect', false, (p) => sendDirect(deps, ctx, p));
+  handle('message:sendGroup', false, (p) => sendGroup(deps, ctx, p));
   handle('sync:request', true, (p) => syncMessages(deps, ctx, p));
   handle('message:delivered', false, (p) => ackDelivered(deps, ctx, p));
   handle('message:read', false, (p) => markRead(deps, ctx, p));

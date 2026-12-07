@@ -18,6 +18,7 @@ export interface ConversationRow {
   disappearSeconds: number;
   /** server time of the last timer change applied (last-writer-wins) */
   timerUpdatedAt: string | null;
+  isGroup?: number;
 }
 
 export interface MessageRow {
@@ -61,6 +62,53 @@ export interface ControlOutboxRow {
   attempts: number;
 }
 
+
+export interface GroupRow {
+  id: string;
+  name: string;
+  description: string;
+  infoVersion: number;
+  role: 'owner' | 'admin' | 'member';
+  senderKeyEpoch: number;
+  memberCount: number;
+}
+
+export interface GroupMemberRow {
+  groupId: string;
+  userId: string;
+  role: 'owner' | 'admin' | 'member';
+  joinedAt: string;
+}
+
+export interface GroupSendChainRow {
+  groupId: string;
+  epoch: number;
+  chainIndex: number;
+  chainKeyB64: string;
+}
+
+export interface GroupRecvChainRow {
+  groupId: string;
+  senderDeviceId: string;
+  epoch: number;
+  nextIndex: number;
+  chainKeyB64: string;
+  skippedJson: string;
+}
+
+export interface ParkedGroupMessageRow {
+  clientId: string;
+  messageId: string;
+  seq: number;
+  groupId: string;
+  senderId: string;
+  senderDeviceId: string;
+  msgClass: string;
+  payloadJson: string;
+  createdAt: string;
+  expiresAt: string | null;
+}
+
 export const DELETED_TEXT = 'This message was deleted';
 
 const DB_KEY_STORE = 'pookie.db.key';
@@ -98,6 +146,51 @@ export class LocalDatabase {
     await db.execAsync(`PRAGMA key = "x'${hexKey}'";`);
     await db.execAsync(`
       PRAGMA journal_mode = WAL;
+
+      CREATE TABLE IF NOT EXISTS groups (
+        id TEXT PRIMARY KEY NOT NULL,
+        name TEXT NOT NULL DEFAULT 'Group',
+        description TEXT NOT NULL DEFAULT '',
+        infoVersion INTEGER NOT NULL DEFAULT 0,
+        role TEXT NOT NULL DEFAULT 'member',
+        senderKeyEpoch INTEGER NOT NULL DEFAULT 0,
+        memberCount INTEGER NOT NULL DEFAULT 1
+      );
+      CREATE TABLE IF NOT EXISTS group_members (
+        groupId TEXT NOT NULL,
+        userId TEXT NOT NULL,
+        role TEXT NOT NULL DEFAULT 'member',
+        joinedAt TEXT NOT NULL,
+        PRIMARY KEY (groupId, userId)
+      );
+      CREATE TABLE IF NOT EXISTS group_send_chains (
+        groupId TEXT PRIMARY KEY NOT NULL,
+        epoch INTEGER NOT NULL,
+        chainIndex INTEGER NOT NULL,
+        chainKeyB64 TEXT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS group_recv_chains (
+        groupId TEXT NOT NULL,
+        senderDeviceId TEXT NOT NULL,
+        epoch INTEGER NOT NULL,
+        nextIndex INTEGER NOT NULL,
+        chainKeyB64 TEXT NOT NULL,
+        skippedJson TEXT NOT NULL DEFAULT '{}',
+        PRIMARY KEY (groupId, senderDeviceId, epoch)
+      );
+      CREATE TABLE IF NOT EXISTS parked_group_messages (
+        clientId TEXT PRIMARY KEY NOT NULL,
+        messageId TEXT NOT NULL,
+        seq INTEGER NOT NULL,
+        groupId TEXT NOT NULL,
+        senderId TEXT NOT NULL,
+        senderDeviceId TEXT NOT NULL,
+        msgClass TEXT NOT NULL,
+        payloadJson TEXT NOT NULL,
+        createdAt TEXT NOT NULL,
+        expiresAt TEXT
+      );
+      CREATE INDEX IF NOT EXISTS idx_parked_group ON parked_group_messages (groupId, senderDeviceId);
       CREATE TABLE IF NOT EXISTS meta (
         k TEXT PRIMARY KEY NOT NULL,
         v TEXT NOT NULL
@@ -157,6 +250,7 @@ export class LocalDatabase {
     await db.execAsync('ALTER TABLE conversations ADD COLUMN pinnedAt TEXT').catch(() => undefined);
     await db.execAsync('ALTER TABLE conversations ADD COLUMN archived INTEGER NOT NULL DEFAULT 0').catch(() => undefined);
     await db.execAsync('ALTER TABLE conversations ADD COLUMN muted INTEGER NOT NULL DEFAULT 0').catch(() => undefined);
+    await db.execAsync('ALTER TABLE conversations ADD COLUMN isGroup INTEGER NOT NULL DEFAULT 0').catch(() => undefined);
     await db.execAsync("ALTER TABLE messages ADD COLUMN kind TEXT NOT NULL DEFAULT 'text'").catch(() => undefined);
     await db.execAsync('ALTER TABLE messages ADD COLUMN payloadJson TEXT').catch(() => undefined);
     // Phase 7 migrations (each ALTER fails harmlessly when the column already exists)
@@ -543,6 +637,134 @@ export class LocalDatabase {
   async bumpControlAttempts(clientId: string): Promise<void> {
     const db = await this.open();
     await db.runAsync('UPDATE control_outbox SET attempts = attempts + 1 WHERE clientId = ?', [clientId]);
+  }
+
+
+  // ---------------- groups (Phase 8c) ----------------
+  async upsertGroup(g: Partial<GroupRow> & { id: string }): Promise<void> {
+    const db = await this.open();
+    const existing = await this.getGroup(g.id);
+    const next: GroupRow = {
+      id: g.id,
+      name: g.name ?? existing?.name ?? 'Encrypted Group',
+      description: g.description ?? existing?.description ?? '',
+      infoVersion: g.infoVersion ?? existing?.infoVersion ?? 0,
+      role: g.role ?? existing?.role ?? 'member',
+      senderKeyEpoch: g.senderKeyEpoch ?? existing?.senderKeyEpoch ?? 0,
+      memberCount: g.memberCount ?? existing?.memberCount ?? 1,
+    };
+    await db.runAsync(
+      'INSERT OR REPLACE INTO groups (id, name, description, infoVersion, role, senderKeyEpoch, memberCount) VALUES (?, ?, ?, ?, ?, ?, ?)',
+      [next.id, next.name, next.description, next.infoVersion, next.role, next.senderKeyEpoch, next.memberCount],
+    );
+    const convId = 'g:' + g.id;
+    await db.runAsync(
+      'INSERT OR IGNORE INTO conversations (id, peerUserId, peerName, peerEmail, unreadCount, isGroup) VALUES (?, ?, ?, ?, 0, 1)',
+      [convId, g.id, next.name, ''],
+    );
+    await db.runAsync('UPDATE conversations SET peerName = ?, isGroup = 1 WHERE id = ?', [next.name, convId]);
+  }
+
+  async getGroup(groupId: string): Promise<GroupRow | null> {
+    const db = await this.open();
+    return (await db.getFirstAsync<GroupRow>('SELECT * FROM groups WHERE id = ?', [groupId])) ?? null;
+  }
+
+  async listGroups(): Promise<GroupRow[]> {
+    const db = await this.open();
+    return db.getAllAsync<GroupRow>('SELECT * FROM groups ORDER BY name ASC');
+  }
+
+  async replaceGroupMembers(groupId: string, members: GroupMemberRow[]): Promise<void> {
+    const db = await this.open();
+    await db.runAsync('DELETE FROM group_members WHERE groupId = ?', [groupId]);
+    for (const m of members) {
+      await db.runAsync(
+        'INSERT INTO group_members (groupId, userId, role, joinedAt) VALUES (?, ?, ?, ?)',
+        [groupId, m.userId, m.role, m.joinedAt],
+      );
+    }
+  }
+
+  async listGroupMembers(groupId: string): Promise<GroupMemberRow[]> {
+    const db = await this.open();
+    return db.getAllAsync<GroupMemberRow>('SELECT * FROM group_members WHERE groupId = ? ORDER BY joinedAt ASC', [groupId]);
+  }
+
+  async getGroupMemberRole(groupId: string, userId: string): Promise<'owner' | 'admin' | 'member' | null> {
+    const db = await this.open();
+    const row = await db.getFirstAsync<{ role: 'owner' | 'admin' | 'member' }>(
+      'SELECT role FROM group_members WHERE groupId = ? AND userId = ?',
+      [groupId, userId],
+    );
+    return row?.role ?? null;
+  }
+
+  async getGroupSendChain(groupId: string): Promise<GroupSendChainRow | null> {
+    const db = await this.open();
+    return (await db.getFirstAsync<GroupSendChainRow>('SELECT * FROM group_send_chains WHERE groupId = ?', [groupId])) ?? null;
+  }
+
+  async saveGroupSendChain(row: GroupSendChainRow): Promise<void> {
+    const db = await this.open();
+    await db.runAsync(
+      'INSERT OR REPLACE INTO group_send_chains (groupId, epoch, chainIndex, chainKeyB64) VALUES (?, ?, ?, ?)',
+      [row.groupId, row.epoch, row.chainIndex, row.chainKeyB64],
+    );
+  }
+
+  async getGroupRecvChain(groupId: string, senderDeviceId: string, epoch: number): Promise<GroupRecvChainRow | null> {
+    const db = await this.open();
+    return (
+      (await db.getFirstAsync<GroupRecvChainRow>(
+        'SELECT * FROM group_recv_chains WHERE groupId = ? AND senderDeviceId = ? AND epoch = ?',
+        [groupId, senderDeviceId, epoch],
+      )) ?? null
+    );
+  }
+
+  async saveGroupRecvChain(row: GroupRecvChainRow): Promise<void> {
+    const db = await this.open();
+    await db.runAsync(
+      'INSERT OR REPLACE INTO group_recv_chains (groupId, senderDeviceId, epoch, nextIndex, chainKeyB64, skippedJson) VALUES (?, ?, ?, ?, ?, ?)',
+      [row.groupId, row.senderDeviceId, row.epoch, row.nextIndex, row.chainKeyB64, row.skippedJson],
+    );
+  }
+
+  async deleteStaleGroupChains(groupId: string, activeEpoch: number): Promise<void> {
+    const db = await this.open();
+    await db.runAsync('DELETE FROM group_recv_chains WHERE groupId = ? AND epoch < ?', [groupId, activeEpoch]);
+    await db.runAsync('DELETE FROM group_send_chains WHERE groupId = ? AND epoch < ?', [groupId, activeEpoch]);
+  }
+
+  async parkGroupMessage(row: ParkedGroupMessageRow): Promise<void> {
+    const db = await this.open();
+    await db.runAsync(
+      'INSERT OR IGNORE INTO parked_group_messages (clientId, messageId, seq, groupId, senderId, senderDeviceId, msgClass, payloadJson, createdAt, expiresAt) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+      [row.clientId, row.messageId, row.seq, row.groupId, row.senderId, row.senderDeviceId, row.msgClass, row.payloadJson, row.createdAt, row.expiresAt],
+    );
+  }
+
+  async takeParkedGroupMessages(groupId: string, senderDeviceId: string): Promise<ParkedGroupMessageRow[]> {
+    const db = await this.open();
+    const rows = await db.getAllAsync<ParkedGroupMessageRow>(
+      'SELECT * FROM parked_group_messages WHERE groupId = ? AND senderDeviceId = ? ORDER BY seq ASC',
+      [groupId, senderDeviceId],
+    );
+    if (rows.length > 0) {
+      await db.runAsync('DELETE FROM parked_group_messages WHERE groupId = ? AND senderDeviceId = ?', [groupId, senderDeviceId]);
+    }
+    return rows;
+  }
+
+  async removeGroupLocally(groupId: string): Promise<void> {
+    const db = await this.open();
+    await db.runAsync('DELETE FROM groups WHERE id = ?', [groupId]);
+    await db.runAsync('DELETE FROM group_members WHERE groupId = ?', [groupId]);
+    await db.runAsync('DELETE FROM group_send_chains WHERE groupId = ?', [groupId]);
+    await db.runAsync('DELETE FROM group_recv_chains WHERE groupId = ?', [groupId]);
+    await db.runAsync('DELETE FROM parked_group_messages WHERE groupId = ?', [groupId]);
+    await db.runAsync('DELETE FROM conversations WHERE id = ?', ['g:' + groupId]);
   }
 
   async clearAll(): Promise<void> {

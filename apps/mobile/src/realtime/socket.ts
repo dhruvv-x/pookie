@@ -1,3 +1,7 @@
+import { groupConversationId, type GroupPayload, type GroupSignal, type GroupSummary } from '@pookie/shared';
+import { canAcceptGroupInfo, canAcceptSkd, decideGroupControl } from '../chat/groupRules';
+import { decryptAnyDirectEnvelope, decryptGroupPayloadWithSodium, encryptGroupPayloadWithSodium, encryptGroupSignalEnvelopes, generateSenderSendChain, signSkdPayload, verifySkdPayload, type GroupSodium, type ReceiveChain, type SendChain } from '../crypto/groupCrypto';
+import { base64ToBytes, bytesToBase64 } from '../lib/base64';
 import { AppState } from 'react-native';
 import { io, type Socket } from 'socket.io-client';
 import {
@@ -22,7 +26,6 @@ import type { ApiClient } from '../api/client';
 import { uuidV4FromBytes, type DeviceIdentity } from '../auth/deviceCrypto';
 import type { DeviceIdentityStore } from '../auth/deviceIdentityStore';
 import {
-  decryptEnvelope,
   encryptEnvelopes,
   UnsupportedPayloadError,
   type TargetDevice,
@@ -332,6 +335,7 @@ export class ChatService {
         }
       }
       await this.flushControls();
+      await this.syncGroups();
     } finally {
       this.flushingOutbox = false;
     }
@@ -431,18 +435,31 @@ export class ChatService {
 
     for (const m of messages) {
       if (m.seq > maxSeq) maxSeq = m.seq;
+      if (m.kind === 'group') {
+        if (await this.handleIncomingGroup(m, myIdentity, me.id, previewsToRefresh)) {
+          notifyCount++;
+        }
+        if (m.sender !== me.id) deliveredSeqs.push(m.seq);
+        continue;
+      }
       const env = m.envelopes?.find((e) => e.deviceId === myIdentity.deviceId);
       if (!env) continue;
 
       let payload: PlaintextPayload | null = null;
       let failure: 'decrypt' | 'unsupported' | null = null;
       try {
-        payload = await decryptEnvelope({
+        const res = await decryptAnyDirectEnvelope({
           myIdentity,
           senderDeviceId: m.senderDevice,
           clientId: m.clientId,
           envelope: env,
         });
+        if (res.kind === 'signal') {
+          await this.handleIncomingGroupSignal(m, res.data, myIdentity, me.id, previewsToRefresh);
+          if (m.sender !== me.id) deliveredSeqs.push(m.seq);
+          continue;
+        }
+        payload = res.data;
       } catch (e) {
         failure = e instanceof UnsupportedPayloadError ? 'unsupported' : 'decrypt';
       }
@@ -543,6 +560,561 @@ export class ChatService {
     this.notify();
     if (notifyCount > 0) this.incomingHook?.();
   }
+
+
+  // ------------------------------------------------------------------ groups (Phase 8c)
+
+  private async getGroupSodium(): Promise<GroupSodium> {
+    const sodium = (await getSodium()) as unknown as GroupSodium;
+    await sodium.ready;
+    return sodium;
+  }
+
+  async syncGroups(): Promise<void> {
+    try {
+      const res = await this.api.request<{ groups: GroupSummary[] }>('GET', '/api/groups');
+      for (const g of res.groups) {
+        await this.db.upsertGroup({
+          id: g.id,
+          role: g.role,
+          senderKeyEpoch: g.senderKeyEpoch,
+          memberCount: g.memberCount,
+        });
+        await this.db.replaceGroupMembers(
+          g.id,
+          g.members.map((m) => ({ groupId: g.id, userId: m.userId, role: m.role, joinedAt: m.joinedAt })),
+        );
+      }
+      this.notify();
+    } catch { /* ignore offline group sync */ }
+  }
+
+  async syncGroup(groupId: string): Promise<GroupSummary | null> {
+    try {
+      const g = await this.api.request<GroupSummary>('GET', '/api/groups/' + encodeURIComponent(groupId));
+      await this.db.upsertGroup({
+        id: g.id,
+        role: g.role,
+        senderKeyEpoch: g.senderKeyEpoch,
+        memberCount: g.memberCount,
+      });
+      await this.db.replaceGroupMembers(
+        g.id,
+        g.members.map((m) => ({ groupId: g.id, userId: m.userId, role: m.role, joinedAt: m.joinedAt })),
+      );
+      this.notify();
+      return g;
+    } catch {
+      return null;
+    }
+  }
+
+  private async ensureSendChain(groupId: string, epoch: number): Promise<SendChain> {
+    const existing = await this.db.getGroupSendChain(groupId);
+    if (existing && existing.epoch === epoch) {
+      return { epoch: existing.epoch, index: existing.chainIndex, chainKey: base64ToBytes(existing.chainKeyB64) };
+    }
+    const sodium = await this.getGroupSodium();
+    const fresh = generateSenderSendChain(sodium, epoch);
+    await this.db.saveGroupSendChain({
+      groupId,
+      epoch: fresh.epoch,
+      chainIndex: fresh.index,
+      chainKeyB64: bytesToBase64(fresh.chainKey),
+    });
+    await this.distributeSendChain(groupId, fresh);
+    return fresh;
+  }
+
+  private async distributeSendChain(groupId: string, chain: SendChain, onlyUserIds?: string[]): Promise<void> {
+    const stored = await this.session.get();
+    if (!stored) return;
+    const myIdentity = await this.identity.getOrCreate();
+    const sodium = await this.getGroupSodium();
+
+    const devsRes = await this.api.request<{ devices: Array<TargetDevice & { userId: string }> }>(
+      'GET',
+      '/api/groups/' + encodeURIComponent(groupId) + '/devices',
+    );
+    const targets = devsRes.devices.filter((d) => {
+      if (d.deviceId === myIdentity.deviceId) return false;
+      if (onlyUserIds && !onlyUserIds.includes(d.userId)) return false;
+      return true;
+    });
+    if (targets.length === 0) return;
+
+    const chainKeyB64 = bytesToBase64(chain.chainKey);
+    const signature = signSkdPayload(sodium, myIdentity, {
+      groupId,
+      epoch: chain.epoch,
+      chainIndex: chain.index,
+      chainKey: chainKeyB64,
+    });
+    const signal: GroupSignal = {
+      v: 1,
+      type: 'skd',
+      groupId,
+      epoch: chain.epoch,
+      chainIndex: chain.index,
+      chainKey: chainKeyB64,
+      signature,
+    };
+
+    const byUser = new Map<string, TargetDevice[]>();
+    for (const t of targets) {
+      const list = byUser.get(t.userId) ?? [];
+      list.push(t);
+      byUser.set(t.userId, list);
+    }
+
+    if (!this.socket?.connected) await this.connect();
+    for (const [toUserId, userTargets] of byUser.entries()) {
+      const clientId = uuidV4FromBytes(sodium.randombytes_buf(16));
+      const envelopes = await encryptGroupSignalEnvelopes({
+        senderIdentity: myIdentity,
+        recipients: userTargets,
+        clientId,
+        signal,
+      });
+      if (envelopes.length === 0 || !this.socket?.connected) continue;
+      await new Promise((resolve) => {
+        this.socket!.emit('message:sendDirect', { clientId, to: toUserId, class: 'control', envelopes }, resolve);
+      });
+    }
+  }
+
+  private async broadcastGroupInfo(groupId: string, onlyUserIds?: string[]): Promise<void> {
+    const grp = await this.db.getGroup(groupId);
+    if (!grp) return;
+    const myIdentity = await this.identity.getOrCreate();
+    const sodium = await this.getGroupSodium();
+    const devsRes = await this.api.request<{ devices: Array<TargetDevice & { userId: string }> }>(
+      'GET',
+      '/api/groups/' + encodeURIComponent(groupId) + '/devices',
+    );
+    const targets = devsRes.devices.filter((d) => {
+      if (d.deviceId === myIdentity.deviceId) return false;
+      if (onlyUserIds && !onlyUserIds.includes(d.userId)) return false;
+      return true;
+    });
+    if (targets.length === 0) return;
+
+    const signal: GroupSignal = {
+      v: 1,
+      type: 'groupinfo',
+      groupId,
+      name: grp.name,
+      ...(grp.description ? { description: grp.description } : {}),
+      version: grp.infoVersion,
+    };
+    const byUser = new Map<string, TargetDevice[]>();
+    for (const t of targets) {
+      const list = byUser.get(t.userId) ?? [];
+      list.push(t);
+      byUser.set(t.userId, list);
+    }
+    if (!this.socket?.connected) await this.connect();
+    for (const [toUserId, userTargets] of byUser.entries()) {
+const clientId = uuidV4FromBytes(sodium.randombytes_buf(16));
+const envelopes = await encryptGroupSignalEnvelopes({
+senderIdentity: myIdentity,
+recipients: userTargets,
+clientId,
+signal,
+});
+if (envelopes.length === 0 || !this.socket?.connected) continue;
+await new Promise((resolve) => {
+this.socket!.emit('message:sendDirect', { clientId, to: toUserId, class: 'control', envelopes }, resolve);
+});
+}
+}
+private async onGroupChanged(p: { groupId: string; epoch: number; change: string }): Promise<void> {
+const summary = await this.syncGroup(p.groupId);
+if (!summary) {
+await this.db.removeGroupLocally(p.groupId);
+this.notify();
+return;
+}
+if (p.change === 'member_removed') {
+await this.db.deleteStaleGroupChains(p.groupId, summary.senderKeyEpoch);
+await this.ensureSendChain(p.groupId, summary.senderKeyEpoch);
+} else if (p.change === 'member_added') {
+const chain = await this.ensureSendChain(p.groupId, summary.senderKeyEpoch);
+await this.distributeSendChain(p.groupId, chain);
+await this.broadcastGroupInfo(p.groupId);
+}
+}
+async createGroup(params: { name: string; description?: string; memberEmails: string[] }): Promise<string> {
+const stored = await this.session.get();
+if (!stored) throw new Error('Not signed in');
+const memberIds: string[] = [];
+for (const email of params.memberEmails) {
+const clean = email.trim().toLowerCase();
+if (!clean) continue;
+const u = await this.lookupUserByEmail(clean);
+if (u.id !== stored.user.id) memberIds.push(u.id);
+}
+if (memberIds.length === 0) throw new Error('Add at least one valid member email');
+const summary = await this.api.request<GroupSummary>('POST', '/api/groups', { memberIds });
+await this.db.upsertGroup({
+id: summary.id,
+name: params.name.trim() || 'Encrypted Group',
+description: params.description?.trim() ?? '',
+infoVersion: 1,
+role: summary.role,
+senderKeyEpoch: summary.senderKeyEpoch,
+memberCount: summary.memberCount,
+});
+await this.db.replaceGroupMembers(
+summary.id,
+summary.members.map((m) => ({ groupId: summary.id, userId: m.userId, role: m.role, joinedAt: m.joinedAt })),
+);
+const chain = await this.ensureSendChain(summary.id, summary.senderKeyEpoch);
+await this.distributeSendChain(summary.id, chain);
+await this.broadcastGroupInfo(summary.id);
+this.notify();
+return groupConversationId(summary.id);
+}
+async addGroupMembersByEmail(groupId: string, emails: string[]): Promise<void> {
+const userIds: string[] = [];
+for (const e of emails) {
+const clean = e.trim().toLowerCase();
+if (!clean) continue;
+const u = await this.lookupUserByEmail(clean);
+userIds.push(u.id);
+}
+if (userIds.length === 0) return;
+const summary = await this.api.request<GroupSummary>('POST', '/api/groups/' + encodeURIComponent(groupId) + '/members', { userIds });
+await this.db.upsertGroup({ id: summary.id, role: summary.role, senderKeyEpoch: summary.senderKeyEpoch, memberCount: summary.memberCount });
+await this.db.replaceGroupMembers(
+summary.id,
+summary.members.map((m) => ({ groupId: summary.id, userId: m.userId, role: m.role, joinedAt: m.joinedAt })),
+);
+const chain = await this.ensureSendChain(summary.id, summary.senderKeyEpoch);
+await this.distributeSendChain(summary.id, chain, userIds);
+await this.broadcastGroupInfo(summary.id, userIds);
+this.notify();
+}
+async removeOrLeaveGroup(groupId: string, targetUserId: string): Promise<void> {
+const stored = await this.session.get();
+if (!stored) return;
+const res = await this.api.request<{ groupId: string; senderKeyEpoch: number; memberCount: number }>(
+'DELETE',
+'/api/groups/' + encodeURIComponent(groupId) + '/members/' + encodeURIComponent(targetUserId),
+);
+if (targetUserId === stored.user.id) {
+await this.db.removeGroupLocally(groupId);
+this.notify();
+return;
+}
+await this.syncGroup(groupId);
+await this.db.deleteStaleGroupChains(groupId, res.senderKeyEpoch);
+await this.ensureSendChain(groupId, res.senderKeyEpoch);
+}
+async updateGroupInfo(groupId: string, name: string, description = ''): Promise<void> {
+const grp = await this.db.getGroup(groupId);
+if (!grp) return;
+await this.db.upsertGroup({ id: groupId, name: name.trim(), description: description.trim(), infoVersion: grp.infoVersion + 1 });
+await this.broadcastGroupInfo(groupId);
+this.notify();
+}
+async sendGroupPayload(groupId: string, payload: PlaintextPayload): Promise<void> {
+const stored = await this.session.get();
+if (!stored) throw new Error('Not signed in');
+const myIdentity = await this.identity.getOrCreate();
+const sodium = await this.getGroupSodium();
+let grp = await this.db.getGroup(groupId);
+if (!grp) {
+await this.syncGroup(groupId);
+grp = await this.db.getGroup(groupId);
+}
+if (!grp) throw new Error('Group not found');
+const chain = await this.ensureSendChain(groupId, grp.senderKeyEpoch);
+const clientId = uuidV4FromBytes(sodium.randombytes_buf(16));
+const createdAt = new Date().toISOString();
+const convId = groupConversationId(groupId);
+const { nextChain, wirePayload } = encryptGroupPayloadWithSodium(sodium, {
+identity: myIdentity,
+groupId,
+clientId,
+chain,
+payload,
+});
+const isCtrl = isControlPayload(payload);
+if (!isCtrl) {
+const summary = summarizeContent(payload);
+await this.db.upsertConversation({
+id: convId,
+peerUserId: groupId,
+peerName: grp.name,
+peerEmail: '',
+lastMessageText: summary,
+lastMessageAt: createdAt,
+});
+await this.db.insertOptimisticMessage({
+clientId,
+conversationId: convId,
+senderId: stored.user.id,
+senderDeviceId: myIdentity.deviceId,
+text: summary,
+kind: payload.type,
+payloadJson: JSON.stringify(payload),
+status: 'sending',
+createdAt,
+isMine: 1,
+expiresAt: computeExpiresAt(createdAt, payload.ttl),
+});
+this.notify();
+}
+if (!this.socket?.connected) await this.connect();
+if (!this.socket?.connected) {
+if (!isCtrl) await this.db.markMessageFailed(clientId);
+this.notify();
+return;
+}
+const ack = await new Promise<{ ok: true; data: { messageId: string; seq: number } } | { ok: false; error: string }>(
+(resolve) => {
+this.socket!.emit(
+'message:sendGroup',
+{ clientId, groupId, class: wireClassFor(payload), payload: wirePayload },
+resolve,
+);
+},
+);
+if (!ack.ok) {
+if (ack.error === 'epoch_changed') {
+const refreshed = await this.syncGroup(groupId);
+if (refreshed) {
+await this.db.deleteStaleGroupChains(groupId, refreshed.senderKeyEpoch);
+await this.ensureSendChain(groupId, refreshed.senderKeyEpoch);
+}
+}
+if (!isCtrl) await this.db.markMessageFailed(clientId);
+this.notify();
+throw new Error(ack.error);
+}
+await this.db.saveGroupSendChain({
+groupId,
+epoch: nextChain.epoch,
+chainIndex: nextChain.index,
+chainKeyB64: bytesToBase64(nextChain.chainKey),
+});
+if (!isCtrl) {
+await this.db.markMessageSent(clientId, ack.data.messageId, ack.data.seq);
+}
+this.notify();
+}
+private async handleIncomingGroupSignal(
+m: WireMessage,
+signal: GroupSignal,
+myIdentity: DeviceIdentity,
+myId: string,
+previewsToRefresh: Set<string>,
+): Promise<void> {
+let grp = await this.db.getGroup(signal.groupId);
+if (!grp) {
+await this.syncGroup(signal.groupId);
+grp = await this.db.getGroup(signal.groupId);
+}
+const senderRole = await this.db.getGroupMemberRole(signal.groupId, m.sender);
+if (signal.type === 'groupinfo') {
+if (!canAcceptGroupInfo({ senderRole, incoming: signal, currentVersion: grp?.infoVersion ?? 0 })) return;
+await this.db.upsertGroup({
+id: signal.groupId,
+name: signal.name,
+description: signal.description ?? '',
+infoVersion: signal.version,
+});
+return;
+}
+if (!canAcceptSkd({ senderRole, skd: signal, knownEpoch: grp?.senderKeyEpoch ?? 0 })) return;
+const devsRes = await this.api.request<{ devices: Array<TargetDevice & { userId: string }> }>(
+'GET',
+'/api/groups/' + encodeURIComponent(signal.groupId) + '/devices',
+);
+const senderDev = devsRes.devices.find((d) => d.deviceId === m.senderDevice && d.userId === m.sender);
+if (!senderDev) return;
+const sodium = await this.getGroupSodium();
+const idOk = sodium.crypto_sign_verify_detached(
+base64ToBytes(senderDev.identityKeySignature),
+base64ToBytes(senderDev.identityKey),
+base64ToBytes(senderDev.signingKey),
+);
+if (!idOk) return;
+if (!verifySkdPayload(sodium, senderDev.signingKey, m.senderDevice, signal)) return;
+await this.db.saveGroupRecvChain({
+groupId: signal.groupId,
+senderDeviceId: m.senderDevice,
+epoch: signal.epoch,
+nextIndex: signal.chainIndex,
+chainKeyB64: signal.chainKey,
+skippedJson: '{}',
+});
+const parked = await this.db.takeParkedGroupMessages(signal.groupId, m.senderDevice);
+for (const p of parked) {
+const wire: WireMessage = {
+seq: p.seq,
+messageId: p.messageId,
+sender: p.senderId,
+senderDevice: p.senderDeviceId,
+conversationId: groupConversationId(p.groupId),
+kind: 'group',
+class: p.msgClass as WireMessage['class'],
+clientId: p.clientId,
+groupPayload: JSON.parse(p.payloadJson) as GroupPayload,
+status: 'delivered',
+createdAt: p.createdAt,
+...(p.expiresAt ? { expiresAt: p.expiresAt } : {}),
+};
+await this.handleIncomingGroup(wire, myIdentity, myId, previewsToRefresh);
+}
+}
+private async handleIncomingGroup(
+m: WireMessage,
+myIdentity: DeviceIdentity,
+myId: string,
+previewsToRefresh: Set<string>,
+): Promise<boolean> {
+if (!m.groupPayload) return false;
+const groupId = m.conversationId.startsWith('g:') ? m.conversationId.slice(2) : m.conversationId;
+if (m.senderDevice === myIdentity.deviceId) return false;
+const chainRow = await this.db.getGroupRecvChain(groupId, m.senderDevice, m.groupPayload.senderKeyEpoch);
+if (!chainRow) {
+await this.db.parkGroupMessage({
+clientId: m.clientId,
+messageId: m.messageId,
+seq: m.seq,
+groupId,
+senderId: m.sender,
+senderDeviceId: m.senderDevice,
+msgClass: m.class,
+payloadJson: JSON.stringify(m.groupPayload),
+createdAt: m.createdAt,
+expiresAt: m.expiresAt ?? null,
+});
+return false;
+}
+const devsRes = await this.api.request<{ devices: Array<TargetDevice & { userId: string }> }>(
+'GET',
+'/api/groups/' + encodeURIComponent(groupId) + '/devices',
+);
+const senderDev = devsRes.devices.find((d) => d.deviceId === m.senderDevice && d.userId === m.sender);
+if (!senderDev) return false;
+const sodium = await this.getGroupSodium();
+if (
+!sodium.crypto_sign_verify_detached(
+base64ToBytes(senderDev.identityKeySignature),
+base64ToBytes(senderDev.identityKey),
+base64ToBytes(senderDev.signingKey),
+)
+) {
+return false;
+}
+const skippedObj = JSON.parse(chainRow.skippedJson || '{}') as Record<string, string>;
+const skippedMap = new Map<number, Uint8Array>();
+for (const [k, v] of Object.entries(skippedObj)) skippedMap.set(Number(k), base64ToBytes(v));
+const currentChain: ReceiveChain = {
+epoch: chainRow.epoch,
+nextIndex: chainRow.nextIndex,
+chainKey: base64ToBytes(chainRow.chainKeyB64),
+skipped: skippedMap,
+};
+let decrypted: { nextChain: ReceiveChain; payload: PlaintextPayload };
+try {
+decrypted = decryptGroupPayloadWithSodium(sodium, {
+groupId,
+clientId: m.clientId,
+senderDeviceId: m.senderDevice,
+senderSigningKey: senderDev.signingKey,
+chain: currentChain,
+wirePayload: m.groupPayload,
+});
+} catch {
+return false;
+}
+const nextSkipped: Record<string, string> = {};
+for (const [k, v] of decrypted.nextChain.skipped.entries()) nextSkipped[String(k)] = bytesToBase64(v);
+await this.db.saveGroupRecvChain({
+groupId,
+senderDeviceId: m.senderDevice,
+epoch: decrypted.nextChain.epoch,
+nextIndex: decrypted.nextChain.nextIndex,
+chainKeyB64: bytesToBase64(decrypted.nextChain.chainKey),
+skippedJson: JSON.stringify(nextSkipped),
+});
+const isMine = m.sender === myId;
+const payload = decrypted.payload;
+if (m.class === 'control' || isControlPayload(payload)) {
+if (m.class === 'control' && isControlPayload(payload)) {
+const senderRole = await this.db.getGroupMemberRole(groupId, m.sender);
+const conv = await this.db.getConversation(m.conversationId);
+const targetRow = payload.type === 'timer' ? null : await this.db.getMessage(payload.target);
+const decision = decideGroupControl(payload, {
+senderId: m.sender,
+senderRole,
+conversationId: m.conversationId,
+createdAt: m.createdAt,
+target:
+targetRow && !targetRow.hidden
+? {
+conversationId: targetRow.conversationId,
+senderId: targetRow.senderId,
+kind: targetRow.kind ?? 'text',
+deletedAt: targetRow.deletedAt ?? null,
+editedAt: targetRow.editedAt ?? null,
+}
+: null,
+timerUpdatedAt: conv?.timerUpdatedAt ?? null,
+});
+if (decision.action !== 'ignore') {
+await this.applyControl(m, payload, isMine, myId, previewsToRefresh);
+}
+}
+return false;
+}
+const text = summarizeContent(payload);
+const expiresAt = computeExpiresAt(m.createdAt, payload.ttl);
+if (expiresAt && expiresAt <= new Date().toISOString()) return false;
+const inserted = await this.db.upsertIncomingMessage({
+clientId: m.clientId,
+messageId: m.messageId,
+seq: m.seq,
+conversationId: m.conversationId,
+senderId: m.sender,
+senderDeviceId: m.senderDevice,
+text,
+kind: payload.type,
+payloadJson: JSON.stringify(payload),
+status: m.status,
+createdAt: m.createdAt,
+isMine: isMine ? 1 : 0,
+expiresAt,
+});
+let removedByPending = false;
+if (inserted) {
+const applied = await this.applyPendingControls(m.clientId, m.conversationId, previewsToRefresh);
+removedByPending = applied.deleted;
+}
+const grp = await this.db.getGroup(groupId);
+const existingConv = await this.db.getConversation(m.conversationId);
+const isCurrentlyOpen = this.activeConversationId === m.conversationId;
+await this.db.upsertConversation({
+id: m.conversationId,
+peerUserId: groupId,
+peerName: grp?.name ?? existingConv?.peerName ?? 'Encrypted Group',
+peerEmail: '',
+lastMessageText: text,
+lastMessageAt: m.createdAt,
+incrementUnread: inserted && !isMine && !isCurrentlyOpen && !removedByPending,
+});
+return shouldNotify({
+isMine,
+isNew: inserted && !removedByPending,
+muted: existingConv?.muted === 1,
+isOpenChat: isCurrentlyOpen,
+appActive: AppState.currentState === 'active',
+});
+}
 
   // ------------------------------------------------------------------ control messages (Phase 7)
 
@@ -1013,3 +1585,5 @@ export class ChatService {
     this.notify();
   }
 }
+
+

@@ -1,3 +1,6 @@
+import { createGroupsRouter } from './routes/groups';
+import { createMongoDeviceStore, createMongoGroupStore, createMongoMessageStore } from './stores/mongo';
+import type { GroupStore, MessageStore } from './stores/types';
 import { createPrivacyRouter } from './routes/privacy';
 import cors from 'cors';
 import express from 'express';
@@ -18,7 +21,7 @@ import type { AuthDeps } from './services/auth';
 import { createDiskBlobStore } from './services/blobStore';
 import { buildDeps } from './services/container';
 
-export function createApp(deps: AuthDeps = buildDeps()): Express {
+export function createApp(deps: AuthDeps = buildDeps(), extra?: { groups?: GroupStore; messages?: MessageStore }): Express {
   const env = getEnv();
   const app = express();
 
@@ -72,6 +75,7 @@ export function createApp(deps: AuthDeps = buildDeps()): Express {
   );
   app.use('/api/users', createUsersRouter(deps));
   app.use('/api/users', createPrivacyRouter(deps));
+  app.use('/api/groups', createGroupsRouter(deps, { groups: extra?.groups ?? createMongoGroupStore(), users: deps.users, devices: deps.devices ?? createMongoDeviceStore(), messages: extra?.messages ?? createMongoMessageStore() }));
 
   app.use(notFoundHandler);
   app.use(errorHandler);

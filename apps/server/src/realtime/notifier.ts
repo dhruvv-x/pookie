@@ -8,5 +8,6 @@ export interface Notifier {
   status(userId: string, p: { messageId: string; clientId: string; status: DeliveryStatus; by: string }): void;
   typing(userId: string, p: { from: string; isTyping: boolean }): void;
   /** `session:revoked` to one device, then its sockets are closed. */
+  groupChanged(userId: string, p: { groupId: string; epoch: number; change: 'created' | 'member_added' | 'member_removed' | 'role_changed' | 'owner_transferred' }): void;
   sessionRevoked(deviceDbId: string, reason: 'logout' | 'logout_all' | 'token_reuse'): void;
 }

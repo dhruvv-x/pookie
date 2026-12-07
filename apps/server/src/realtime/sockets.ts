@@ -53,6 +53,9 @@ export function initSockets(httpServer: http.Server, deps: RealtimeDeps): Server
     typing(userId, p) {
       io.to(userRoom(userId)).emit('typing', p);
     },
+    groupChanged(userId, p) {
+      io.to(userRoom(userId)).emit('group:changed', p);
+    },
     sessionRevoked(deviceDbId, reason) {
       const room = deviceRoom(deviceDbId);
       io.to(room).emit('session:revoked', { reason });
