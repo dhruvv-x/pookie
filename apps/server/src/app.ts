@@ -1,3 +1,4 @@
+import { createPrivacyRouter } from './routes/privacy';
 import cors from 'cors';
 import express from 'express';
 import type { Express } from 'express';
@@ -11,8 +12,10 @@ import { errorHandler, notFoundHandler } from './middleware/error';
 import { makeLimiter } from './middleware/rateLimit';
 import { createAuthRouter } from './routes/auth';
 import { createDevicesRouter } from './routes/devices';
+import { createMediaRouter } from './routes/media';
 import { createUsersRouter } from './routes/users';
 import type { AuthDeps } from './services/auth';
+import { createDiskBlobStore } from './services/blobStore';
 import { buildDeps } from './services/container';
 
 export function createApp(deps: AuthDeps = buildDeps()): Express {
@@ -63,7 +66,12 @@ export function createApp(deps: AuthDeps = buildDeps()): Express {
 
   app.use('/api/auth', createAuthRouter(deps));
   app.use('/api/devices', createDevicesRouter(deps));
+  app.use(
+    '/api/media',
+    createMediaRouter(deps, { blobs: createDiskBlobStore(env.MEDIA_DIR), retentionDays: env.MESSAGE_RETENTION_DAYS }),
+  );
   app.use('/api/users', createUsersRouter(deps));
+  app.use('/api/users', createPrivacyRouter(deps));
 
   app.use(notFoundHandler);
   app.use(errorHandler);

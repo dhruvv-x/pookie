@@ -18,6 +18,13 @@ describe('parseEnv', () => {
     expect(env.GOOGLE_WEB_CLIENT_ID).toBeUndefined();
   });
 
+  it('push settings: enabled by default, can be switched off, empty access token means none', () => {
+    expect(parseEnv(valid).PUSH_ENABLED).toBe(true);
+    expect(parseEnv({ ...valid, PUSH_ENABLED: 'false' }).PUSH_ENABLED).toBe(false);
+    expect(parseEnv({ ...valid, EXPO_ACCESS_TOKEN: '' }).EXPO_ACCESS_TOKEN).toBeUndefined();
+    expect(() => parseEnv({ ...valid, PUSH_ENABLED: 'maybe' })).toThrow(/PUSH_ENABLED/);
+  });
+
   it('refuses to start without required secrets', () => {
     expect(() => parseEnv({ ...valid, JWT_ACCESS_SECRET: undefined })).toThrow(/JWT_ACCESS_SECRET/);
     expect(() => parseEnv({ ...valid, MONGO_URI: '' })).toThrow(/MONGO_URI/);

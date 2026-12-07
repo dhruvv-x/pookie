@@ -40,8 +40,10 @@ For each device `d` in `D`:
 6. Envelope = `{ deviceId, ephemeralPublicKey, nonce, ciphertext }`
 
 Wire: `sendDirectMessageSchema` in `packages/shared`. The server validates that
-every envelope's `deviceId` belongs to a non-revoked device of the recipient
-or of the sender, and splits envelopes into two inbox entries (see 6).
+the envelope set is EXACTLY `D` (no duplicate, unknown/revoked or missing device;
+otherwise `409 device_set_changed` and the client refetches the device list,
+re-encrypts and retries with the same `clientId`), and splits envelopes into two
+inbox entries (see 6). The sending device never gets an envelope for itself.
 
 Plaintext `P` is a versioned, typed payload (text / image / voice / poll /
 location / reaction / edit / delete / receipts ...). The real type exists only
@@ -51,8 +53,8 @@ inside `P`.
 
 The server stores only a coarse class: `text`, `media`, `control`. Everything
 else (image vs voice vs poll vs location, reactions, edits, deletes) is inside
-the ciphertext. `control` is used for edits, deletes, reactions and key
-messages so that they are indistinguishable from each other.
+the ciphertext. `control` is used for edits, deletes, reactions, disappearing-timer changes and
+key messages so that they are indistinguishable from each other. Section 18 defines the Phase 7 payloads.
 
 ## 5. Groups (sender keys)
 
@@ -110,6 +112,13 @@ Each inbox has a monotonic `seq` (`Counter`, atomic `$inc`).
 
 The server sees blob size and upload/download timing, never the content or key.
 
+Media endpoints (v1 implementation): `POST /api/media/upload?peerId=` takes the raw ciphertext
+(`application/octet-stream`) and returns `{ mediaId, sizeBytes }`; `GET /api/media/:id` returns the
+ciphertext only to users in `Media.allowedUsers` (uploader + peer). Blobs sit behind a `BlobStore`
+interface (local disk now, S3/R2 later). The v1 client encrypts the whole file with one
+XChaCha20-Poly1305 call (key + nonce inside the E2EE payload); chunked secretstream, thumbnails and
+resumable multipart upload from the list above are a later upgrade.
+
 ## 9. Scheduled messages
 
 Encrypted on the device at schedule time and stored as ciphertext
@@ -128,12 +137,12 @@ Edge cases:
 
 ## 10. Push notifications
 
-Data-only FCM, high priority. Payload contains no plaintext, no sender name,
+Data-only, high priority. Payload contains no plaintext, no sender name,
 no conversation id: only `{ type: "sync" }`. The app wakes, runs
-`sync:request`, decrypts locally and shows a local notification (notifee).
+`sync:request`, decrypts locally and shows a generic local notification (`expo-notifications`).
 iOS limitation: background wake for data-only pushes is best-effort and can be
 throttled. v1 accepts this; a Notification Service Extension that decrypts
-in-extension is a later hardening step.
+in-extension is a later hardening step. Details of the v1 implementation are in section 17.
 
 ## 11. Key verification
 
@@ -148,16 +157,19 @@ a contact's device list or keys change.
 | Who talks to whom, and when | sender/recipient ids, timestamps |
 | Message size, class (`text`/`media`/`control`) | padding is NOT implemented |
 | Group membership and roles | needed for fan-out |
-| Device list, platform, FCM token, last seen | |
+| Device list, platform, push token (`Device.fcmToken`), last seen | |
+| When a device is woken by a push (timing only) | also visible to Expo / Google (FCM) / Apple (APNs), who see the token and the constant payload, never content |
 | Email address, display name, about | email is the account identifier and the contact-discovery key (exact match only) |
 | Whether the account has a password and/or a linked Google account | password is stored only as a bcrypt hash |
 | Media blob size and access times | |
+| Disappearing timer length of a message | `expiresAt` = now + timer (section 6). Whether a chat has a timer is therefore visible, the setting itself travels as a `control` message |
+| That a `control` message was sent (and when) | not whether it is an edit, delete, reaction or timer change |
 | Presence/typing (ephemeral, to shared-chat users only) | |
 | Block list | |
 | Reports: only what the reporter chose to attach | |
 
 NOT visible: message text, media content, voice, polls, locations, reactions,
-edits, deletes, file names, mime types, captions.
+edits, deletes, replies/quotes, forwards, stars, file names, mime types, captions.
 
 ## 13. Known limitations (honest list)
 
@@ -237,3 +249,168 @@ Rules the app follows:
 Known limitations: on iOS the Keychain survives an app reinstall, so a reinstall can restore a still-valid session.
 The Android dev build allows plain `http://` to the dev server (`usesCleartextTraffic`); production builds must use HTTPS
 and turn that flag off (Phase 11).
+
+## 16. Realtime (Phase 3a)
+
+Socket.IO on the API server (+ Redis adapter). Handshake: `io(url, { auth: { token: accessToken } })`; same checks
+as HTTP (valid JWT AND device not revoked). A rejected handshake is a `connect_error` whose `message` is the code
+(`token_expired` -> refresh and reconnect; `session_revoked`/`invalid_token` -> log out). Every socket joins
+`user:<userId>` and `device:<deviceDbId>`.
+
+| Client -> server | Ack / effect |
+|---|---|
+| `message:sendDirect` | `{ok:true,data:{messageId,seq}}` or `{ok:false,error:code}`. `seq` = seq of the copy in the SENDER'S inbox, `0` if the sender has no other device. Idempotent on `clientId` (a retry returns the same ids and pushes nothing twice). |
+| `sync:request {afterSeq,limit}` | `{messages,hasMore}`. Call after every (re)connect and on push wake-up. |
+| `message:delivered {seqs}` | sent -> delivered, sender gets `message:status`. |
+| `message:read {conversationId,upToSeq}` | -> read, sender gets `message:status`. (Read-receipt privacy toggle: Phase 4.) |
+| `typing {to,isTyping}` | forwarded, never stored; dropped silently if the recipient blocked the sender. |
+
+Server -> client: `message:new` (to the recipient's devices and to the sender's OTHER devices), `message:status`,
+`typing`, `session:revoked {reason}` (then the device's sockets are closed).
+
+Error codes: `bad_request`, `session_revoked`, `recipient_not_found`, `recipient_no_devices`, `device_set_changed`,
+`too_large`, `rate_limited`, `internal`.
+
+Rules for clients:
+- A synced entry may have no envelope for this device (it is the sender's own copy made for its OTHER devices, or the
+  device registered later). Skip it, but still advance the stored cursor.
+- Persist `message:new`/sync results BEFORE sending `message:delivered`.
+- Blocked senders get a normal ack and nothing is delivered (they cannot tell).
+- Disappearing timers and retention share `expiresAt` = now + min(retention, timer). A device that does not sync
+  within `MESSAGE_RETENTION_DAYS` loses the message.
+
+Limits per minute: sendDirect 60/user, sync 30/device, delivered 120/user, read 120/user, typing 120/user.
+Counters live in Redis and fail open if Redis is down.
+
+Known limitation: `seq` is allocated before the insert, so under heavy concurrency entry N+1 can become visible a
+moment before N. Clients should sync with a small overlap (`afterSeq = lastSeq - 20`) and dedupe by `messageId`.
+
+## 17. Push wake-ups (Phase 6)
+
+**Registering a token.** After login (and on every app start) the app asks for notification permission, obtains its
+Expo push token (`ExponentPushToken[...]`) and calls `PATCH /api/devices/push-token` with `{ "token": "<token>" }`
+(`pushTokenSchema` in `packages/shared`). `{ "token": null }` unregisters (sent when the user withdraws the permission).
+The server stores it in `Device.fcmToken` of the device named by the JWT (`did`), so a device can only change its own
+token. A token belongs to exactly one device row: saving it clears it from every other row (a phone that switched
+accounts must not keep waking the old account's device). A revoked device cannot set a token (`404`) and is never pushed.
+
+**Sending.** When `message:sendDirect` stores a NEW inbox copy (a retry with the same `clientId` pushes nothing, a message
+from a sender the recipient blocked pushes nothing), the server wakes every active device with a token of
+  - the recipient, and
+  - the sender's OTHER devices (they receive the own-copy).
+
+The request to `https://exp.host/--/api/v2/push/send` (Expo relays to FCM / APNs) is ALWAYS this constant message, one per token:
+
+```json
+{ "to": "ExponentPushToken[...]", "data": { "type": "sync" }, "priority": "high", "ttl": 3600, "_contentAvailable": true }
+```
+
+No `title`, `body`, `sound`, `badge`, `channelId`, sender, `conversationId` or `messageId`. `_contentAvailable` makes it a
+silent background push on iOS. Bursts are coalesced per user: one push immediately, at most one more at the end of a
+3 s window (so the LAST message of a burst always gets a wake-up). Push is best effort and never fails a send; the
+message is already stored and is also delivered over the socket / next `sync:request`. A ticket error
+`DeviceNotRegistered` clears the stored token. Env: `EXPO_ACCESS_TOKEN` (optional, Expo "enhanced push security"),
+`PUSH_ENABLED=false` switches pushes off.
+
+**Waking the app.** The app defines a background task (`expo-task-manager` + `Notifications.registerTaskAsync`) that
+runs `ChatService.wakeAndSync()`: connect the socket if needed, `sync:request` (single-flight, a sync requested while one
+runs is repeated once afterwards), decrypt locally, persist, then send `message:delivered`. If the app is not in the
+foreground and the task had to open the socket itself, the socket is closed again afterwards (no false "online").
+A push received in the foreground triggers the same sync.
+
+**Generic local notification.** After a sync/live batch stored at least one NEW message the app shows ONE local
+notification, `POOKIE` / `New encrypted message`, with a fixed identifier (a new one replaces the old; they never stack
+and never contain text, sender or conversation), unless every new message was
+  - sent by me (own copy from another device), or
+  - already stored (duplicate), or
+  - in a muted conversation (local flag), or
+  - in the conversation that is open on screen while the app is in the foreground.
+
+Notes: mute is a local setting and is never sent to the server, so a muted chat still wakes the device (the server cannot
+know); the app just stays silent. Android needs FCM credentials in the EAS project (`google-services.json` +
+`eas credentials`), iOS needs an APNs key (EAS manages it). Expo/Google/Apple learn only the token and the timing of wake-ups.
+
+## 18. Message actions (Phase 7)
+
+The plaintext `P` inside every envelope (section 3) is validated on both ends by `payloadSchema` in
+`packages/shared/src/payload.ts`. A receiver MUST `safeParse` it before acting on any field; a payload that fails
+validation is shown as "Unsupported message" (content) or silently dropped (`class: "control"`). `PROTOCOL_VERSION` stays
+`1`: every field below is additive, and the Phase 5 payloads (`text`, `media`, `contact`, `location`) are unchanged.
+
+**Message reference.** A message is addressed by its `clientId` (`ref`, 8-64 chars). It is identical in every copy of the
+message (recipient devices and the sender's other devices) and is already the idempotency key (section 6). The
+server never sees a `ref`.
+
+### 18.1 Content extras (inside `text`, `media`, `contact`, `location`)
+
+| Field | Meaning |
+|---|---|
+| `replyTo: { ref, senderId, preview }` | Reply quote. `preview` is a one-line copy (<= 140 chars) of the original, so the quote still renders after the original is deleted or expired. `senderId` decides "You" vs the contact's name. |
+| `forwarded: true` | Shown as "Forwarded". The origin chat/sender is NOT disclosed. Media is downloaded, decrypted and re-encrypted with a fresh key and uploaded for the new peer (`Media.allowedUsers` of the original does not include the new peer). `replyTo` and `ttl` of the original are dropped; the target chat's own timer applies. |
+| `ttl` | The chat's disappearing timer in seconds when the message was written (0/absent = keep). |
+
+### 18.2 Control payloads (`class: "control"` on the wire)
+
+| `type` | Fields | Effect at the receiver |
+|---|---|---|
+| `edit` | `target`, `text` | Replace the text of the target. |
+| `delete` | `target` | "Delete for everyone": the target becomes a visible tombstone ("This message was deleted"); content, reactions, star and cached media are removed. |
+| `reaction` | `target`, `emoji \| null` | Set (or with `null` remove) the sender's single reaction on the target. |
+| `timer` | `seconds` (0, 86400, 604800, 7776000) | The conversation's timer for FUTURE messages. The UI offers Off / 24 h / 7 d. |
+
+The wire class and the payload type MUST agree: a `control` message whose payload is not a control payload, and a
+non-control message whose payload is a control payload, are dropped (still acknowledged with `message:delivered`).
+Control messages never create a bubble, never raise the unread counter and never produce a local notification
+(they still wake the device through the data-only push, which is indistinguishable from any other wake-up).
+
+**Authorization (enforced by the receiver, `apps/mobile/src/chat/controlRules.ts`).** The authenticated sender of the control is
+the `sender` the server stamped on the inbox entry, not a payload field.
+- `edit` and `delete`: only the author of the target (`target.senderId == control sender`). `edit` only applies to
+  `text` messages that are not deleted. The 15-minute edit window is a UI rule; receivers do not enforce it because they
+  cannot trust the sender's clock.
+- `reaction`: any participant of the chat, on any non-deleted message.
+- A control only affects messages of ITS OWN conversation (`target.conversationId == control conversationId`).
+- Local system notices (`kind: "system"`) can never be targeted.
+
+**Ordering and idempotency.** Every control carries the server `createdAt` of its inbox entry and is applied
+last-writer-wins: an `edit` applies only if newer than the target's `editedAt`; a `reaction` only if newer than that reactor's
+stored reaction (a removal is stored as a marker, so a late older reaction cannot resurrect it); a `timer` only if newer
+than `timerUpdatedAt`. Re-delivery (sync overlap, retry) is therefore a no-op. A control whose target is not stored yet
+(it arrived first) is parked in `pending_controls` and applied, in order, when the target message is stored. Parked
+controls are dropped after 30 days.
+
+**Sending.** The sender applies the change locally first (it never receives an envelope for itself), then queues the
+control in a local `control_outbox` and sends it to the peer's devices and the sender's other devices exactly like a
+message (section 3), so it works offline and survives restarts. A queued control is dropped after 8 failed attempts or 7 days.
+Delete-for-everyone is offered only for own messages the server already accepted; edit only for own text messages
+less than 15 minutes old.
+
+### 18.3 Local-only actions (nothing is sent)
+
+- **Delete for me:** the row is scrubbed (text, payload, reactions, star, cached media file) and kept as a hidden
+  tombstone, so a re-synced copy cannot reappear (`INSERT OR IGNORE` on `clientId`).
+- **Star:** a flag in the local database; never leaves the device. Starred messages are listed in `Starred messages`.
+- **Mute / pin / archive** stay local (Phase 4).
+
+### 18.4 Disappearing messages
+
+- Setting: a `timer` control (18.2). Both users and the sender's other devices converge on the same value; a local
+  system notice ("You set disappearing messages to 24 hours") is added to the chat on every device.
+- Each new message is stamped with `ttl` (inside `P`) and sent with `expiresInSeconds = ttl`, so the server's copy
+  expires at the same moment through the Mongo TTL index on `expiresAt` (section 6). The timer starts when the message is
+  SENT (not when it is read) and is not paused while offline.
+- The receiver stores `expiresAt = createdAt + ttl` and purges locally: on every sync, every 30 s while the app runs,
+  and `listMessages` never returns an expired row even before the next purge. A purged row is scrubbed (as "Delete for
+  me"), its cached decrypted media file is deleted and the chat-list preview is recomputed. A message that arrives
+  already expired is not stored and not notified.
+- Changing the timer does not affect messages already sent. Starring does not exempt a message from expiry.
+- Limits: a screenshot, a forward made before expiry, or a peer that modifies the app can keep a copy; the timer is a
+  cooperative privacy feature, not a guarantee. The encrypted media blob on the server is not deleted when the chat
+  message expires (it is bound to `MESSAGE_RETENTION_DAYS` / blob cleanup, Phase 11).
+
+### 18.5 What the server learns from Phase 7
+
+Nothing new except what section 12 lists: that a `control` message exists and when it was sent, and the timer length
+through `expiresAt`. It cannot tell an edit from a delete, a reaction or a timer change, and it never sees `ref`,
+`replyTo`, `forwarded`, stars or text.
+

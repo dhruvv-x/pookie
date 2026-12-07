@@ -17,3 +17,12 @@ apps/mobile/ios/
 *.aab
 *.keystore
 *.jks
+
+.uploads
+
+# local encrypted media blobs (dev)
+apps/server/data/
+
+# Firebase service-account keys (SECRET: upload via `eas credentials`, never commit)
+*firebase-adminsdk*.json
+service-account*.json

@@ -42,6 +42,17 @@ const envSchema = z.object({
   REFRESH_TOKEN_TTL_DAYS: z.coerce.number().int().min(1).max(90).default(30),
   MESSAGE_RETENTION_DAYS: z.coerce.number().int().min(1).max(365).default(30),
 
+  // Encrypted media blobs on local disk (dev / single instance). Use S3/R2 behind BlobStore in production.
+  MEDIA_DIR: z.string().min(1).default('./data/media'),
+
+  // Phase 6: data-only wake-up pushes through the Expo Push service (which relays to FCM / APNs).
+  // EXPO_ACCESS_TOKEN is optional ("enhanced push security" in the Expo dashboard); PUSH_ENABLED=false turns pushes off.
+  EXPO_ACCESS_TOKEN: optionalString,
+  PUSH_ENABLED: z
+    .enum(['true', 'false'])
+    .default('true')
+    .transform((v) => v === 'true'),
+
   // Optional until the phase that needs them
   S3_ENDPOINT: optionalString,
   S3_REGION: optionalString,

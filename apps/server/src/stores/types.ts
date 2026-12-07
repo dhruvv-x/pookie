@@ -1,4 +1,4 @@
-import type { RegisterDevice } from '@pookie/shared';
+import type { DeliveryStatus, Envelope, MessageClass, RegisterDevice, WireMessage } from '@pookie/shared';
 
 export interface UserRecord {
   id: string;
@@ -65,6 +65,14 @@ export interface DeviceStore {
   /** returns the ids of devices that were active and are now revoked */
   revokeAll(userId: string, now: Date): Promise<string[]>;
   touch(id: string, now: Date): Promise<void>;
+  /**
+   * Saves (or with `null` clears) the push token of ONE active device. A token belongs to exactly one
+   * device: it is removed from every other device first (a phone that changed accounts must not keep
+   * waking the previous account's device row). Returns false when the device is missing or revoked.
+   */
+  setPushToken(id: string, token: string | null): Promise<boolean>;
+  /** Forgets a token the push service reported as dead (`DeviceNotRegistered`). */
+  clearPushToken(token: string): Promise<void>;
 }
 
 export interface RefreshRecord {
@@ -89,4 +97,42 @@ export interface RefreshStore {
   revokeFamily(family: string, now: Date): Promise<void>;
   revokeDevice(deviceId: string, now: Date): Promise<void>;
   revokeUser(userId: string, now: Date): Promise<void>;
+}
+
+/** One inbox entry to store (a direct message creates one per receiving user). */
+export interface NewCopy {
+  owner: string;
+  messageId: string;
+  sender: string;
+  /** client uuid of the sending device */
+  senderDevice: string;
+  conversationId: string;
+  class: MessageClass;
+  clientId: string;
+  envelopes: Envelope[];
+  expiresAt?: Date;
+}
+
+/** A message whose delivery state changed; the SENDER is told about it. */
+export interface StatusChange {
+  sender: string;
+  messageId: string;
+  clientId: string;
+  status: DeliveryStatus;
+}
+
+export interface MessageStore {
+  /**
+   * Idempotent on (owner, sender, clientId): when that copy already exists it is returned with
+   * created=false and nothing is written. Allocates the owner's next inbox `seq`.
+   */
+  addCopy(copy: NewCopy): Promise<{ message: WireMessage; created: boolean }>;
+  /** Up to `limit` entries with seq > afterSeq, ascending. */
+  listAfter(owner: string, afterSeq: number, limit: number): Promise<WireMessage[]>;
+  /** sent -> delivered for messages SENT BY OTHERS to `owner`. Returns only the ones that changed. */
+  markDelivered(owner: string, seqs: number[], now: Date): Promise<StatusChange[]>;
+  /** sent|delivered -> read for messages from others in one conversation up to `upToSeq`. */
+  markRead(owner: string, conversationId: string, upToSeq: number, now: Date): Promise<StatusChange[]>;
+  /** true when `blocker` has blocked `blocked` */
+  isBlocked(blocker: string, blocked: string): Promise<boolean>;
 }

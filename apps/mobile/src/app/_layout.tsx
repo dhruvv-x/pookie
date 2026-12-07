@@ -3,6 +3,8 @@ import { Stack } from 'expo-router';
 import * as SplashScreen from 'expo-splash-screen';
 import { StatusBar } from 'expo-status-bar';
 import { useEffect } from 'react';
+// Side effects (must load first, also when Android starts the app headless for a push): wake-up task + notification handler.
+import '../push/background';
 import { useAuthStore } from '../store/authStore';
 
 SplashScreen.preventAutoHideAsync().catch(() => undefined);

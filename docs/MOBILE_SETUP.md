@@ -97,3 +97,21 @@ Phone par installed **Pookie** app kholo > Metro ka QR scan karo / URL daalo. `.
 4. Phir login karo > Settings > **Log out all devices** > login screen.
 5. Google se login (step 4 poora hone ke baad).
 6. `pnpm test` (server 70 tests + mobile tests) pass.
+
+## Phase 6: push notifications (wake-up pushes)
+Push pe sirf ek constant "sync" signal jaata hai (koi text / sender / chat id nahi). App jaagkar khud sync + decrypt karta hai.
+
+1. Naya native module aaya hai (`expo-task-manager`, `expo-notifications` plugin, iOS background mode), isliye **nayi dev build zaroori hai**:
+```powershell
+pnpm install
+cd apps\mobile
+eas build --profile development --platform android
+```
+2. **Android / FCM:** Firebase console mein project banao, Android app add karo (package `com.dhruv.pookie`), `google-services.json` download karke
+   `apps/mobile/google-services.json` mein rakho aur `app.json` ke `android` mein `"googleServicesFile": "./google-services.json"` jodo.
+   Phir FCM V1 service-account key Expo ko do: `eas credentials` > Android > Google Service Account > "FCM V1".
+   (Ye file commit mat karo agar private rakhna ho; EAS secret file bhi use kar sakte ho.)
+3. **iOS:** `eas credentials` APNs key khud bana deta hai (Apple Developer account chahiye).
+4. Server `.env` mein (optional) `EXPO_ACCESS_TOKEN=` aur `PUSH_ENABLED=true`. Server ko internet se `https://exp.host` tak jaana aana chahiye.
+5. Test: do phones/accounts, receiver app ko **kill** karo, dusre phone se message bhejo. "New encrypted message" aana chahiye.
+   Emulator par push token nahi milta (sirf real device).

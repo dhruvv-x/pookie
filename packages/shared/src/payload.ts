@@ -1,0 +1,149 @@
+import { z } from 'zod';
+import { CONTROL_TYPES, LIMITS } from './constants';
+import { disappearingSecondsSchema, objectIdSchema } from './schemas';
+
+/**
+ * The PLAINTEXT payload `P` that is encrypted inside every envelope (docs/PROTOCOL.md section 3 and 18).
+ * The server never sees any of this. Receivers MUST parse with `payloadSchema` before trusting a field.
+ *
+ * A message is referred to by its `clientId` (`ref`): it is identical in every copy of the message
+ * (sender's devices and recipient's devices) and is already the idempotency key.
+ */
+const refSchema = z.string().min(8).max(64);
+
+/** Quote shown above a reply. `preview` is a truncated copy of the original, so the quote survives deletes/expiry. */
+export const replyRefSchema = z.object({
+  ref: refSchema,
+  senderId: objectIdSchema,
+  preview: z.string().max(LIMITS.maxReplyPreviewChars * 2),
+});
+export type ReplyRef = z.infer<typeof replyRefSchema>;
+
+/** Fields every content payload may carry. */
+const contentExtras = {
+  replyTo: replyRefSchema.optional(),
+  /** true when the sender forwarded this message from another chat (the origin is NOT disclosed) */
+  forwarded: z.literal(true).optional(),
+  /** the conversation's disappearing timer (seconds) when this message was sent; 0/absent = keep */
+  ttl: disappearingSecondsSchema.optional(),
+};
+
+export const mediaKindSchema = z.enum(['image', 'video', 'audio', 'file']);
+
+export const textPayloadSchema = z.object({
+  v: z.literal(1),
+  type: z.literal('text'),
+  text: z.string().min(1).max(LIMITS.maxTextChars),
+  ...contentExtras,
+});
+
+export const mediaPayloadSchema = z.object({
+  v: z.literal(1),
+  type: z.literal('media'),
+  mediaKind: mediaKindSchema,
+  mediaId: z.string().min(1).max(100),
+  fileKey: z.string().min(1).max(100),
+  nonce: z.string().min(1).max(100),
+  mime: z.string().max(200),
+  name: z.string().max(300),
+  size: z.number().int().min(0),
+  durationMs: z.number().int().min(0).optional(),
+  caption: z.string().max(LIMITS.maxTextChars).optional(),
+  ...contentExtras,
+});
+
+export const contactPayloadSchema = z.object({
+  v: z.literal(1),
+  type: z.literal('contact'),
+  name: z.string().max(200),
+  phone: z.string().max(60).optional(),
+  email: z.string().max(320).optional(),
+  ...contentExtras,
+});
+
+export const locationPayloadSchema = z.object({
+  v: z.literal(1),
+  type: z.literal('location'),
+  latitude: z.number().min(-90).max(90),
+  longitude: z.number().min(-180).max(180),
+  label: z.string().max(200).optional(),
+  liveUntil: z.string().max(40).optional(),
+  ...contentExtras,
+});
+
+/** control: replace the text of one of the SENDER'S OWN text messages. */
+export const editPayloadSchema = z.object({
+  v: z.literal(1),
+  type: z.literal('edit'),
+  target: refSchema,
+  text: z.string().min(1).max(LIMITS.maxTextChars),
+});
+
+/** control: "delete for everyone" of one of the SENDER'S OWN messages. (Delete for me is local only.) */
+export const deletePayloadSchema = z.object({
+  v: z.literal(1),
+  type: z.literal('delete'),
+  target: refSchema,
+});
+
+/** control: one reaction per (reactor, message). `emoji: null` removes it. */
+export const reactionPayloadSchema = z.object({
+  v: z.literal(1),
+  type: z.literal('reaction'),
+  target: refSchema,
+  emoji: z.string().min(1).max(16).nullable(),
+});
+
+/** control: the conversation's disappearing timer changed (both sides apply it to FUTURE messages). */
+export const timerPayloadSchema = z.object({
+  v: z.literal(1),
+  type: z.literal('timer'),
+  seconds: disappearingSecondsSchema,
+});
+
+export const payloadSchema = z.discriminatedUnion('type', [
+  textPayloadSchema,
+  mediaPayloadSchema,
+  contactPayloadSchema,
+  locationPayloadSchema,
+  editPayloadSchema,
+  deletePayloadSchema,
+  reactionPayloadSchema,
+  timerPayloadSchema,
+]);
+
+export type PlaintextPayload = z.infer<typeof payloadSchema>;
+export type ContentPayload = Extract<PlaintextPayload, { type: 'text' | 'media' | 'contact' | 'location' }>;
+export type ControlPayload = Extract<PlaintextPayload, { type: (typeof CONTROL_TYPES)[number] }>;
+
+export function isControlPayload(p: PlaintextPayload): p is ControlPayload {
+  return (CONTROL_TYPES as readonly string[]).includes(p.type);
+}
+
+/** The coarse class the server is allowed to see (docs/PROTOCOL.md section 4). */
+export function wireClassFor(p: PlaintextPayload): 'text' | 'media' | 'control' {
+  if (isControlPayload(p)) return 'control';
+  return p.type === 'media' ? 'media' : 'text';
+}
+
+/** One-line summary used for the chat list, reply previews and notifications-free UI. Plain ASCII-safe emoji escapes. */
+export function summarizeContent(p: ContentPayload): string {
+  switch (p.type) {
+    case 'text':
+      return p.text;
+    case 'media':
+      if (p.mediaKind === 'image') return p.caption ? `\u{1F4F7} ${p.caption}` : '\u{1F4F7} Photo';
+      if (p.mediaKind === 'video') return p.caption ? `\u{1F3A5} ${p.caption}` : '\u{1F3A5} Video';
+      if (p.mediaKind === 'audio') return '\u{1F3A4} Voice note';
+      return `\u{1F4C4} ${p.name}`;
+    case 'contact':
+      return `\u{1F464} Contact: ${p.name}`;
+    case 'location':
+      return p.liveUntil ? '\u{1F4CD} Live location' : `\u{1F4CD} ${p.label || 'Location'}`;
+  }
+}
+
+export function truncatePreview(text: string, max: number = LIMITS.maxReplyPreviewChars): string {
+  const clean = text.replace(/\s+/g, ' ').trim();
+  return clean.length > max ? `${clean.slice(0, max - 1)}…` : clean;
+}

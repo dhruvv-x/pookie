@@ -1,5 +1,5 @@
 import { Router } from 'express';
-import { deviceIdParamSchema } from '@pookie/shared';
+import { deviceIdParamSchema, pushTokenSchema } from '@pookie/shared';
 import type { DeviceInfo } from '@pookie/shared';
 import { getAuth, requireAuth } from '../middleware/auth';
 import { logoutDevice } from '../services/auth';
@@ -23,6 +23,15 @@ export function createDevicesRouter(deps: AuthDeps): Router {
       current: d.id === auth.deviceDbId,
     }));
     res.json({ devices: body });
+  });
+
+  // Phase 6: the app registers its Expo push token. Only THIS device (taken from the JWT) can be changed.
+  router.patch('/push-token', async (req, res) => {
+    const { token } = pushTokenSchema.parse(req.body);
+    const auth = getAuth(req);
+    const ok = await deps.devices.setPushToken(auth.deviceDbId, token);
+    if (!ok) throw notFound('Device not found');
+    res.status(204).end();
   });
 
   // Logs out ONE device (also works for the current one). Only the owner's own devices are reachable.

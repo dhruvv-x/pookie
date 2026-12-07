@@ -47,7 +47,24 @@ export const LIMITS = {
   maxSyncBatch: 200,
   /** disappearing-message presets, seconds (0 = off) */
   disappearingPresets: [0, 86_400, 604_800, 7_776_000],
+  /** max characters of one text message / edit (inside the encrypted payload) */
+  maxTextChars: 20_000,
+  /** quoted preview length stored inside a reply */
+  maxReplyPreviewChars: 140,
+  /** the UI only offers "Edit" for this long after sending (receivers do not enforce it) */
+  editWindowSeconds: 15 * 60,
 } as const;
+
+/** Timers offered in the app (Phase 7). The wire also accepts 90 days. */
+export const DISAPPEARING_UI_PRESETS = [
+  { seconds: 0, label: 'Off' },
+  { seconds: 86_400, label: '24 hours' },
+  { seconds: 604_800, label: '7 days' },
+] as const;
+
+/** Payload types that travel as `class: "control"` (never shown as chat bubbles). */
+export const CONTROL_TYPES = ['edit', 'delete', 'reaction', 'timer'] as const;
+export type ControlType = (typeof CONTROL_TYPES)[number];
 
 export const KEY_SIZES = {
   x25519PublicKey: 32,

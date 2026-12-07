@@ -1,3 +1,5 @@
+import { Switch } from 'react-native';
+import { chatService, type PrivacySettings } from '../../services';
 import { useCallback, useEffect, useState } from 'react';
 import { Alert, StyleSheet, View } from 'react-native';
 import type { DeviceInfo } from '@pookie/shared';
@@ -24,12 +26,15 @@ export default function SettingsScreen() {
   const [error, setError] = useState<string | null>(null);
   const [refreshing, setRefreshing] = useState(false);
   const [busyId, setBusyId] = useState<string | null>(null);
+  const [privacy, setPrivacy] = useState<PrivacySettings | null>(null);
   const [busyAction, setBusyAction] = useState<'logout' | 'logoutAll' | null>(null);
 
   const load = useCallback(async () => {
     setError(null);
     try {
-      setDevices(await authService.listDevices());
+      const [devs, priv] = await Promise.all([authService.listDevices(), chatService.getPrivacy().catch(() => null)]);
+      setDevices(devs);
+      if (priv) setPrivacy(priv);
     } catch (err) {
       if (err instanceof SessionEndedError) return; // the app switches to the login screen by itself
       setError(describeError(err));
@@ -123,6 +128,32 @@ export default function SettingsScreen() {
         <AppText variant="title">{user?.displayName ?? '...'}</AppText>
         <AppText muted>{user?.email ?? ''}</AppText>
       </View>
+
+      
+      {privacy ? (
+        <View style={{ backgroundColor: colors.surface, borderColor: colors.border, borderWidth: 1, borderRadius: radius.md, padding: spacing.md, gap: spacing.sm, marginBottom: spacing.md }}>
+          <AppText variant="title">Privacy</AppText>
+          <View style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center' }}>
+            <AppText>Read Receipts</AppText>
+            <Switch
+              value={privacy.readReceipts}
+              onValueChange={(v) => void chatService.updatePrivacy({ readReceipts: v }).then(setPrivacy)}
+            />
+          </View>
+          <View style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center' }}>
+            <AppText>Last Seen ({privacy.lastSeen})</AppText>
+            <Button
+              title="Cycle"
+              variant="secondary"
+              onPress={() => {
+                const order = ['everyone', 'contacts', 'nobody'] as const;
+                const next = order[(order.indexOf(privacy.lastSeen) + 1) % order.length]!;
+                void chatService.updatePrivacy({ lastSeen: next }).then(setPrivacy);
+              }}
+            />
+          </View>
+        </View>
+      ) : null}
 
       <AppText variant="title">Devices</AppText>
 

@@ -99,4 +99,14 @@ export const registerDeviceSchema = z.object({
 });
 export type RegisterDevice = z.infer<typeof registerDeviceSchema>;
 
+/**
+ * `PATCH /api/devices/push-token` (Phase 6). `token` is the Expo push token of THIS device
+ * (`ExponentPushToken[...]`), stored in `Device.fcmToken`; `null` unregisters the device from push.
+ */
+export const EXPO_PUSH_TOKEN_REGEX = /^Expo(nent)?PushToken\[[A-Za-z0-9_-]{8,200}\]$/;
+export const pushTokenSchema = z.object({
+  token: z.string().regex(EXPO_PUSH_TOKEN_REGEX, 'Invalid push token').nullable(),
+});
+export type PushTokenRequest = z.infer<typeof pushTokenSchema>;
+
 export const deliveryStatusSchema = z.enum(DELIVERY_STATUSES);

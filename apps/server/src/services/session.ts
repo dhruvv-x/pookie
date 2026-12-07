@@ -63,7 +63,7 @@ export async function refreshSession(deps: SessionDeps, presentedToken: string):
     const stillValid = !existing.usedAt && !existing.revokedAt && existing.expiresAt > now;
     if (!stillValid && (existing.usedAt || existing.revokedAt)) {
       await deps.refresh.revokeFamily(existing.family, now);
-      await revokeDeviceSession(deps, existing.userId, existing.deviceId);
+      await revokeDeviceSession(deps, existing.userId, existing.deviceId, 'token_reuse');
       throw new AppError(401, 'Session revoked', 'session_revoked');
     }
     throw unauthorized('Refresh token expired');
@@ -81,11 +81,16 @@ export async function refreshSession(deps: SessionDeps, presentedToken: string):
 }
 
 /** Ends one device's session immediately: device revoked (auth middleware rejects it) + its tokens revoked. */
-export async function revokeDeviceSession(deps: SessionDeps, userId: string, deviceDbId: string): Promise<void> {
+export async function revokeDeviceSession(
+  deps: SessionDeps,
+  userId: string,
+  deviceDbId: string,
+  reason: NonNullable<SessionRevokedEvent['reason']> = 'logout',
+): Promise<void> {
   const now = clock(deps);
   await deps.devices.revoke(deviceDbId, now);
   await deps.refresh.revokeDevice(deviceDbId, now);
-  deps.onSessionRevoked?.({ userId, deviceDbId });
+  deps.onSessionRevoked?.({ userId, deviceDbId, reason });
 }
 
 /** Ends every session of a user on every device. */
@@ -93,5 +98,5 @@ export async function revokeAllSessions(deps: SessionDeps, userId: string): Prom
   const now = clock(deps);
   const revoked = await deps.devices.revokeAll(userId, now);
   await deps.refresh.revokeUser(userId, now);
-  for (const deviceDbId of revoked) deps.onSessionRevoked?.({ userId, deviceDbId });
+  for (const deviceDbId of revoked) deps.onSessionRevoked?.({ userId, deviceDbId, reason: 'logout_all' });
 }

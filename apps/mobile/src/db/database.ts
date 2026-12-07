@@ -1,0 +1,556 @@
+﻿import * as SQLite from 'expo-sqlite';
+import type { DeliveryStatus } from '@pookie/shared';
+import { getSodium } from '../auth/sodium';
+import type { KeyValueStore } from '../lib/kvStore';
+
+export interface ConversationRow {
+  id: string;
+  peerUserId: string;
+  peerName: string;
+  peerEmail: string;
+  lastMessageText: string | null;
+  lastMessageAt: string | null;
+  unreadCount: number;
+  pinnedAt: string | null;
+  archived: number;
+  muted: number;
+  /** disappearing-message timer for NEW messages, seconds (0 = off) */
+  disappearSeconds: number;
+  /** server time of the last timer change applied (last-writer-wins) */
+  timerUpdatedAt: string | null;
+}
+
+export interface MessageRow {
+  clientId: string;
+  messageId: string | null;
+  seq: number;
+  conversationId: string;
+  senderId: string;
+  senderDeviceId: string;
+  text: string;
+  kind?: string;
+  payloadJson?: string | null;
+  status: DeliveryStatus | 'sending' | 'failed';
+  createdAt: string;
+  isMine: number;
+  editedAt?: string | null;
+  deletedAt?: string | null;
+  starred?: number;
+  /** local auto-purge time (ISO) or null */
+  expiresAt?: string | null;
+  /** removed locally ("delete for me" / expired): content scrubbed, row kept so sync overlap cannot resurrect it */
+  hidden?: number;
+}
+
+export interface ReactionRow {
+  target: string;
+  senderId: string;
+  emoji: string | null;
+  ts: string;
+}
+
+export interface StarredRow extends MessageRow {
+  peerName: string;
+}
+
+export interface ControlOutboxRow {
+  clientId: string;
+  conversationId: string;
+  payloadJson: string;
+  createdAt: string;
+  attempts: number;
+}
+
+export const DELETED_TEXT = 'This message was deleted';
+
+const DB_KEY_STORE = 'pookie.db.key';
+
+function bytesToHex(bytes: Uint8Array): string {
+  return Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
+}
+
+export class LocalDatabase {
+  private db: SQLite.SQLiteDatabase | null = null;
+  private initPromise: Promise<SQLite.SQLiteDatabase> | null = null;
+
+  constructor(private readonly kv: KeyValueStore) {}
+
+  async open(): Promise<SQLite.SQLiteDatabase> {
+    if (this.db) return this.db;
+    if (!this.initPromise) {
+      this.initPromise = this.init().finally(() => {
+        this.initPromise = null;
+      });
+    }
+    return this.initPromise;
+  }
+
+  private async init(): Promise<SQLite.SQLiteDatabase> {
+    let hexKey = await this.kv.get(DB_KEY_STORE);
+    if (!hexKey) {
+      const sodium = await getSodium();
+      const raw = sodium.randombytes_buf(32);
+      hexKey = bytesToHex(raw);
+      await this.kv.set(DB_KEY_STORE, hexKey);
+    }
+
+    const db = await SQLite.openDatabaseAsync('pookie.db');
+    await db.execAsync(`PRAGMA key = "x'${hexKey}'";`);
+    await db.execAsync(`
+      PRAGMA journal_mode = WAL;
+      CREATE TABLE IF NOT EXISTS meta (
+        k TEXT PRIMARY KEY NOT NULL,
+        v TEXT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS conversations (
+        id TEXT PRIMARY KEY NOT NULL,
+        peerUserId TEXT NOT NULL,
+        peerName TEXT NOT NULL,
+        peerEmail TEXT NOT NULL DEFAULT '',
+        lastMessageText TEXT,
+        lastMessageAt TEXT,
+        unreadCount INTEGER NOT NULL DEFAULT 0,
+        pinnedAt TEXT,
+        archived INTEGER NOT NULL DEFAULT 0,
+        muted INTEGER NOT NULL DEFAULT 0
+      );
+      CREATE TABLE IF NOT EXISTS messages (
+        clientId TEXT PRIMARY KEY NOT NULL,
+        messageId TEXT UNIQUE,
+        seq INTEGER NOT NULL DEFAULT 0,
+        conversationId TEXT NOT NULL,
+        senderId TEXT NOT NULL,
+        senderDeviceId TEXT NOT NULL,
+        text TEXT NOT NULL,
+        status TEXT NOT NULL,
+        createdAt TEXT NOT NULL,
+        isMine INTEGER NOT NULL DEFAULT 0,
+        kind TEXT NOT NULL DEFAULT 'text',
+        payloadJson TEXT
+      );
+      CREATE INDEX IF NOT EXISTS idx_messages_conv_time ON messages(conversationId, createdAt ASC);
+      CREATE TABLE IF NOT EXISTS reactions (
+        target TEXT NOT NULL,
+        senderId TEXT NOT NULL,
+        emoji TEXT,
+        ts TEXT NOT NULL,
+        PRIMARY KEY (target, senderId)
+      );
+      CREATE TABLE IF NOT EXISTS pending_controls (
+        clientId TEXT PRIMARY KEY NOT NULL,
+        target TEXT NOT NULL,
+        conversationId TEXT NOT NULL,
+        senderId TEXT NOT NULL,
+        payloadJson TEXT NOT NULL,
+        createdAt TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_pending_target ON pending_controls(target);
+      CREATE TABLE IF NOT EXISTS control_outbox (
+        clientId TEXT PRIMARY KEY NOT NULL,
+        conversationId TEXT NOT NULL,
+        payloadJson TEXT NOT NULL,
+        createdAt TEXT NOT NULL,
+        attempts INTEGER NOT NULL DEFAULT 0
+      );
+    `);
+
+    await db.execAsync('ALTER TABLE conversations ADD COLUMN pinnedAt TEXT').catch(() => undefined);
+    await db.execAsync('ALTER TABLE conversations ADD COLUMN archived INTEGER NOT NULL DEFAULT 0').catch(() => undefined);
+    await db.execAsync('ALTER TABLE conversations ADD COLUMN muted INTEGER NOT NULL DEFAULT 0').catch(() => undefined);
+    await db.execAsync("ALTER TABLE messages ADD COLUMN kind TEXT NOT NULL DEFAULT 'text'").catch(() => undefined);
+    await db.execAsync('ALTER TABLE messages ADD COLUMN payloadJson TEXT').catch(() => undefined);
+    // Phase 7 migrations (each ALTER fails harmlessly when the column already exists)
+    await db.execAsync('ALTER TABLE messages ADD COLUMN editedAt TEXT').catch(() => undefined);
+    await db.execAsync('ALTER TABLE messages ADD COLUMN deletedAt TEXT').catch(() => undefined);
+    await db.execAsync('ALTER TABLE messages ADD COLUMN starred INTEGER NOT NULL DEFAULT 0').catch(() => undefined);
+    await db.execAsync('ALTER TABLE messages ADD COLUMN expiresAt TEXT').catch(() => undefined);
+    await db.execAsync('ALTER TABLE messages ADD COLUMN hidden INTEGER NOT NULL DEFAULT 0').catch(() => undefined);
+    await db.execAsync('ALTER TABLE conversations ADD COLUMN disappearSeconds INTEGER NOT NULL DEFAULT 0').catch(() => undefined);
+    await db.execAsync('ALTER TABLE conversations ADD COLUMN timerUpdatedAt TEXT').catch(() => undefined);
+    await db.execAsync('CREATE INDEX IF NOT EXISTS idx_messages_expires ON messages(expiresAt)').catch(() => undefined);
+    await db.execAsync('CREATE INDEX IF NOT EXISTS idx_messages_starred ON messages(starred)').catch(() => undefined);
+
+    this.db = db;
+    return db;
+  }
+
+  async getLastSeq(): Promise<number> {
+    const db = await this.open();
+    const row = await db.getFirstAsync<{ v: string }>('SELECT v FROM meta WHERE k = ?', ['last_seq']);
+    return row ? Number(row.v) || 0 : 0;
+  }
+
+  async setLastSeq(seq: number): Promise<void> {
+    const db = await this.open();
+    const current = await this.getLastSeq();
+    if (seq > current) {
+      await db.runAsync('INSERT OR REPLACE INTO meta (k, v) VALUES (?, ?)', ['last_seq', String(seq)]);
+    }
+  }
+
+  async upsertConversation(conv: {
+    id: string;
+    peerUserId: string;
+    peerName: string;
+    peerEmail?: string;
+    lastMessageText?: string;
+    lastMessageAt?: string;
+    incrementUnread?: boolean;
+  }): Promise<void> {
+    const db = await this.open();
+    const existing = await db.getFirstAsync<ConversationRow>('SELECT * FROM conversations WHERE id = ?', [conv.id]);
+    const peerName = conv.peerName || existing?.peerName || 'Unknown';
+    const peerEmail = conv.peerEmail ?? existing?.peerEmail ?? '';
+    const lastMessageText = conv.lastMessageText ?? existing?.lastMessageText ?? null;
+    const lastMessageAt = conv.lastMessageAt ?? existing?.lastMessageAt ?? null;
+    const unreadCount = (existing?.unreadCount ?? 0) + (conv.incrementUnread ? 1 : 0);
+    const pinnedAt = existing?.pinnedAt ?? null;
+    const archived = conv.incrementUnread ? 0 : (existing?.archived ?? 0);
+    const muted = existing?.muted ?? 0;
+    const disappearSeconds = existing?.disappearSeconds ?? 0;
+    const timerUpdatedAt = existing?.timerUpdatedAt ?? null;
+
+    await db.runAsync(
+      `INSERT OR REPLACE INTO conversations
+       (id, peerUserId, peerName, peerEmail, lastMessageText, lastMessageAt, unreadCount, pinnedAt, archived, muted, disappearSeconds, timerUpdatedAt)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [conv.id, conv.peerUserId, peerName, peerEmail, lastMessageText, lastMessageAt, unreadCount, pinnedAt, archived, muted, disappearSeconds, timerUpdatedAt],
+    );
+  }
+
+  async setConversationPin(id: string, pinned: boolean): Promise<void> {
+    const db = await this.open();
+    await db.runAsync('UPDATE conversations SET pinnedAt = ? WHERE id = ?', [
+      pinned ? new Date().toISOString() : null,
+      id,
+    ]);
+  }
+
+  async setConversationArchived(id: string, archived: boolean): Promise<void> {
+    const db = await this.open();
+    await db.runAsync('UPDATE conversations SET archived = ?, pinnedAt = CASE WHEN ? = 1 THEN NULL ELSE pinnedAt END WHERE id = ?', [
+      archived ? 1 : 0,
+      archived ? 1 : 0,
+      id,
+    ]);
+  }
+
+  async setConversationMuted(id: string, muted: boolean): Promise<void> {
+    const db = await this.open();
+    await db.runAsync('UPDATE conversations SET muted = ? WHERE id = ?', [muted ? 1 : 0, id]);
+  }
+
+  async listConversations(includeArchived = false): Promise<ConversationRow[]> {
+    const db = await this.open();
+    const where = includeArchived ? 'WHERE archived = 1' : 'WHERE archived = 0';
+    return db.getAllAsync<ConversationRow>(
+      `SELECT * FROM conversations ${where}
+       ORDER BY CASE WHEN pinnedAt IS NOT NULL THEN 0 ELSE 1 END,
+                COALESCE(pinnedAt, '') DESC,
+                COALESCE(lastMessageAt, '') DESC`,
+    );
+  }
+
+  async countArchivedConversations(): Promise<number> {
+    const db = await this.open();
+    const row = await db.getFirstAsync<{ cnt: number }>('SELECT COUNT(*) as cnt FROM conversations WHERE archived = 1');
+    return row?.cnt ?? 0;
+  }
+
+  async getConversation(id: string): Promise<ConversationRow | null> {
+    const db = await this.open();
+    return db.getFirstAsync<ConversationRow>('SELECT * FROM conversations WHERE id = ?', [id]);
+  }
+
+  async markConversationRead(id: string): Promise<number> {
+    const db = await this.open();
+    await db.runAsync('UPDATE conversations SET unreadCount = 0 WHERE id = ?', [id]);
+    const row = await db.getFirstAsync<{ maxSeq: number | null }>(
+      'SELECT MAX(seq) as maxSeq FROM messages WHERE conversationId = ? AND isMine = 0',
+      [id],
+    );
+    return row?.maxSeq ?? 0;
+  }
+
+  async insertOptimisticMessage(msg: Omit<MessageRow, 'messageId' | 'seq'>): Promise<void> {
+    const db = await this.open();
+    await db.runAsync(
+      `INSERT OR IGNORE INTO messages (clientId, messageId, seq, conversationId, senderId, senderDeviceId, text, kind, payloadJson, status, createdAt, isMine, expiresAt)
+       VALUES (?, NULL, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [msg.clientId, msg.conversationId, msg.senderId, msg.senderDeviceId, msg.text, msg.kind ?? 'text', msg.payloadJson ?? null, msg.status, msg.createdAt, msg.isMine, msg.expiresAt ?? null],
+    );
+  }
+
+  async listPendingOutbox(): Promise<MessageRow[]> {
+    const db = await this.open();
+    return db.getAllAsync<MessageRow>(
+      `SELECT * FROM messages WHERE isMine = 1 AND hidden = 0 AND status IN ('sending', 'failed') ORDER BY createdAt ASC`,
+    );
+  }
+
+  async markMessageSending(clientId: string): Promise<void> {
+    const db = await this.open();
+    await db.runAsync(`UPDATE messages SET status = 'sending' WHERE clientId = ?`, [clientId]);
+  }
+
+  async markMessageSent(clientId: string, messageId: string, seq: number): Promise<void> {
+    const db = await this.open();
+    await db.runAsync(
+      `UPDATE messages SET messageId = ?, seq = ?, status = CASE WHEN status IN ('sending', 'failed') THEN 'sent' ELSE status END WHERE clientId = ?`,
+      [messageId, seq, clientId],
+    );
+  }
+
+  async markMessageFailed(clientId: string): Promise<void> {
+    const db = await this.open();
+    await db.runAsync(`UPDATE messages SET status = 'failed' WHERE clientId = ?`, [clientId]);
+  }
+
+  async upsertIncomingMessage(msg: MessageRow): Promise<boolean> {
+    const db = await this.open();
+    const res = await db.runAsync(
+      `INSERT OR IGNORE INTO messages (clientId, messageId, seq, conversationId, senderId, senderDeviceId, text, kind, payloadJson, status, createdAt, isMine, expiresAt)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [msg.clientId, msg.messageId, msg.seq, msg.conversationId, msg.senderId, msg.senderDeviceId, msg.text, msg.kind ?? 'text', msg.payloadJson ?? null, msg.status, msg.createdAt, msg.isMine, msg.expiresAt ?? null],
+    );
+    if (res.changes === 0 && msg.messageId) {
+      await db.runAsync(
+        `UPDATE messages SET messageId = COALESCE(messageId, ?), seq = CASE WHEN ? > seq THEN ? ELSE seq END WHERE clientId = ?`,
+        [msg.messageId, msg.seq, msg.seq, msg.clientId],
+      );
+      return false;
+    }
+    return true;
+  }
+
+  async updateMessageStatus(messageId: string, clientId: string, status: DeliveryStatus): Promise<void> {
+    const db = await this.open();
+    const rank: Record<string, number> = { failed: 0, sending: 0, sent: 1, delivered: 2, read: 3 };
+    const existing = await db.getFirstAsync<{ status: string }>(
+      'SELECT status FROM messages WHERE messageId = ? OR clientId = ?',
+      [messageId, clientId],
+    );
+    if (!existing) return;
+    if ((rank[status] ?? 0) > (rank[existing.status] ?? 0)) {
+      await db.runAsync('UPDATE messages SET status = ? WHERE messageId = ? OR clientId = ?', [status, messageId, clientId]);
+    }
+  }
+
+  async listMessages(conversationId: string, limit = 60, beforeCreatedAt?: string): Promise<MessageRow[]> {
+    const db = await this.open();
+    const rows = beforeCreatedAt
+      ? await db.getAllAsync(
+          'SELECT * FROM messages WHERE conversationId = ? AND hidden = 0 AND (expiresAt IS NULL OR expiresAt > ?) AND createdAt < ? ORDER BY createdAt DESC, seq DESC LIMIT ?',
+          [conversationId, new Date().toISOString(), beforeCreatedAt, limit],
+        )
+      : await db.getAllAsync(
+          'SELECT * FROM messages WHERE conversationId = ? AND hidden = 0 AND (expiresAt IS NULL OR expiresAt > ?) ORDER BY createdAt DESC, seq DESC LIMIT ?',
+          [conversationId, new Date().toISOString(), limit],
+        );
+    return (rows as MessageRow[]).reverse();
+  }
+
+  // ---------------------------------------------------------------- Phase 7: message actions
+
+  async getMessage(clientId: string): Promise<MessageRow | null> {
+    const db = await this.open();
+    return db.getFirstAsync<MessageRow>('SELECT * FROM messages WHERE clientId = ?', [clientId]);
+  }
+
+  /** Reactions of every message in a chat (emoji NULL rows are removal markers and are not returned). */
+  async listReactions(conversationId: string): Promise<ReactionRow[]> {
+    const db = await this.open();
+    return db.getAllAsync<ReactionRow>(
+      `SELECT r.target, r.senderId, r.emoji, r.ts FROM reactions r
+       JOIN messages m ON m.clientId = r.target
+       WHERE m.conversationId = ? AND m.hidden = 0 AND r.emoji IS NOT NULL
+       ORDER BY r.ts ASC`,
+      [conversationId],
+    );
+  }
+
+  /** Last-writer-wins per (target, reactor). `emoji: null` removes. Returns true when something changed. */
+  async setReaction(target: string, senderId: string, emoji: string | null, ts: string): Promise<boolean> {
+    const db = await this.open();
+    const existing = await db.getFirstAsync<{ ts: string; emoji: string | null }>(
+      'SELECT ts, emoji FROM reactions WHERE target = ? AND senderId = ?',
+      [target, senderId],
+    );
+    if (existing && ts <= existing.ts) return false;
+    await db.runAsync('INSERT OR REPLACE INTO reactions (target, senderId, emoji, ts) VALUES (?, ?, ?, ?)', [
+      target,
+      senderId,
+      emoji,
+      ts,
+    ]);
+    return true;
+  }
+
+  /** Replaces the text of a text message. Returns false when the row is not an editable text message. */
+  async applyEdit(clientId: string, newText: string, ts: string): Promise<boolean> {
+    const db = await this.open();
+    const row = await this.getMessage(clientId);
+    if (!row || row.kind !== 'text' || row.deletedAt || row.hidden) return false;
+    let payload: Record<string, unknown>;
+    try {
+      payload = row.payloadJson ? (JSON.parse(row.payloadJson) as Record<string, unknown>) : { v: 1, type: 'text' };
+    } catch {
+      payload = { v: 1, type: 'text' };
+    }
+    payload['text'] = newText;
+    await db.runAsync('UPDATE messages SET text = ?, payloadJson = ?, editedAt = ? WHERE clientId = ?', [
+      newText,
+      JSON.stringify(payload),
+      ts,
+      clientId,
+    ]);
+    return true;
+  }
+
+  /** "Delete for everyone": keep a visible tombstone, drop content, reactions and the star. */
+  async applyDelete(clientId: string, ts: string): Promise<void> {
+    const db = await this.open();
+    await db.runAsync(
+      `UPDATE messages SET text = ?, kind = 'deleted', payloadJson = NULL, deletedAt = ?, starred = 0, expiresAt = NULL WHERE clientId = ?`,
+      [DELETED_TEXT, ts, clientId],
+    );
+    await db.runAsync('DELETE FROM reactions WHERE target = ?', [clientId]);
+  }
+
+  /**
+   * Local-only removal ("delete for me" and expiry). The row stays as an empty hidden tombstone so that a re-synced
+   * copy (sync overlap, late delivery) is ignored by INSERT OR IGNORE instead of reappearing.
+   */
+  async hideMessage(clientId: string): Promise<void> {
+    const db = await this.open();
+    await db.runAsync(
+      `UPDATE messages SET hidden = 1, text = '', kind = 'hidden', payloadJson = NULL, starred = 0, expiresAt = NULL WHERE clientId = ?`,
+      [clientId],
+    );
+    await db.runAsync('DELETE FROM reactions WHERE target = ?', [clientId]);
+  }
+
+  async setStarred(clientId: string, starred: boolean): Promise<void> {
+    const db = await this.open();
+    await db.runAsync('UPDATE messages SET starred = ? WHERE clientId = ? AND hidden = 0 AND deletedAt IS NULL', [
+      starred ? 1 : 0,
+      clientId,
+    ]);
+  }
+
+  async listStarred(): Promise<StarredRow[]> {
+    const db = await this.open();
+    return db.getAllAsync<StarredRow>(
+      `SELECT m.*, c.peerName AS peerName FROM messages m
+       JOIN conversations c ON c.id = m.conversationId
+       WHERE m.starred = 1 AND m.hidden = 0 AND m.deletedAt IS NULL
+       ORDER BY m.createdAt DESC`,
+    );
+  }
+
+  /** Applies a timer change if it is newer than the last one. Returns true when applied. */
+  async setConversationTimer(id: string, seconds: number, ts: string): Promise<boolean> {
+    const db = await this.open();
+    const conv = await this.getConversation(id);
+    if (!conv) return false;
+    if (conv.timerUpdatedAt && ts <= conv.timerUpdatedAt) return false;
+    await db.runAsync('UPDATE conversations SET disappearSeconds = ?, timerUpdatedAt = ? WHERE id = ?', [seconds, ts, id]);
+    return true;
+  }
+
+  /** A centered local notice in the chat ("Disappearing messages: 24 hours"). Never sent, never notified. */
+  async insertSystemMessage(conversationId: string, text: string, createdAt: string, clientId: string): Promise<void> {
+    const db = await this.open();
+    await db.runAsync(
+      `INSERT OR IGNORE INTO messages (clientId, messageId, seq, conversationId, senderId, senderDeviceId, text, kind, payloadJson, status, createdAt, isMine)
+       VALUES (?, NULL, 0, ?, '', '', ?, 'system', NULL, 'sent', ?, 0)`,
+      [clientId, conversationId, text, createdAt],
+    );
+  }
+
+  /** Recomputes the chat-list preview from the newest visible message (after a delete / edit / expiry). */
+  async refreshConversationPreview(conversationId: string): Promise<void> {
+    const db = await this.open();
+    const last = await db.getFirstAsync<{ text: string; createdAt: string }>(
+      `SELECT text, createdAt FROM messages WHERE conversationId = ? AND hidden = 0 AND kind != 'system'
+       ORDER BY createdAt DESC, seq DESC LIMIT 1`,
+      [conversationId],
+    );
+    await db.runAsync('UPDATE conversations SET lastMessageText = ? WHERE id = ?', [last?.text ?? null, conversationId]);
+  }
+
+  /**
+   * Hides every message whose timer ran out. Returns the conversations to refresh and the media payloads whose
+   * decrypted cache file must be deleted by the caller.
+   */
+  async purgeExpired(nowIso: string): Promise<{ conversationIds: string[]; mediaPayloads: string[] }> {
+    const db = await this.open();
+    const rows = await db.getAllAsync<{ clientId: string; conversationId: string; kind: string; payloadJson: string | null }>(
+      `SELECT clientId, conversationId, kind, payloadJson FROM messages WHERE hidden = 0 AND expiresAt IS NOT NULL AND expiresAt <= ?`,
+      [nowIso],
+    );
+    const conversationIds = new Set<string>();
+    const mediaPayloads: string[] = [];
+    for (const r of rows) {
+      if (r.kind === 'media' && r.payloadJson) mediaPayloads.push(r.payloadJson);
+      conversationIds.add(r.conversationId);
+      await this.hideMessage(r.clientId);
+    }
+    // controls that never found their message are useless after a month
+    const cutoff = new Date(Date.parse(nowIso) - 30 * 86_400_000).toISOString();
+    await db.runAsync('DELETE FROM pending_controls WHERE createdAt < ?', [cutoff]);
+    return { conversationIds: [...conversationIds], mediaPayloads };
+  }
+
+  // controls that arrived before their target message
+  async addPendingControl(c: { clientId: string; target: string; conversationId: string; senderId: string; payloadJson: string; createdAt: string }): Promise<void> {
+    const db = await this.open();
+    await db.runAsync(
+      'INSERT OR IGNORE INTO pending_controls (clientId, target, conversationId, senderId, payloadJson, createdAt) VALUES (?, ?, ?, ?, ?, ?)',
+      [c.clientId, c.target, c.conversationId, c.senderId, c.payloadJson, c.createdAt],
+    );
+  }
+
+  async takePendingControls(target: string): Promise<Array<{ clientId: string; conversationId: string; senderId: string; payloadJson: string; createdAt: string }>> {
+    const db = await this.open();
+    const rows = await db.getAllAsync<{ clientId: string; conversationId: string; senderId: string; payloadJson: string; createdAt: string }>(
+      'SELECT clientId, conversationId, senderId, payloadJson, createdAt FROM pending_controls WHERE target = ? ORDER BY createdAt ASC',
+      [target],
+    );
+    if (rows.length > 0) await db.runAsync('DELETE FROM pending_controls WHERE target = ?', [target]);
+    return rows;
+  }
+
+  // outbox for control messages (edit / delete / reaction / timer sent while offline)
+  async enqueueControl(c: { clientId: string; conversationId: string; payloadJson: string; createdAt: string }): Promise<void> {
+    const db = await this.open();
+    await db.runAsync(
+      'INSERT OR IGNORE INTO control_outbox (clientId, conversationId, payloadJson, createdAt, attempts) VALUES (?, ?, ?, ?, 0)',
+      [c.clientId, c.conversationId, c.payloadJson, c.createdAt],
+    );
+  }
+
+  async listControlOutbox(): Promise<ControlOutboxRow[]> {
+    const db = await this.open();
+    return db.getAllAsync<ControlOutboxRow>('SELECT * FROM control_outbox ORDER BY createdAt ASC');
+  }
+
+  async removeControl(clientId: string): Promise<void> {
+    const db = await this.open();
+    await db.runAsync('DELETE FROM control_outbox WHERE clientId = ?', [clientId]);
+  }
+
+  async bumpControlAttempts(clientId: string): Promise<void> {
+    const db = await this.open();
+    await db.runAsync('UPDATE control_outbox SET attempts = attempts + 1 WHERE clientId = ?', [clientId]);
+  }
+
+  async clearAll(): Promise<void> {
+    if (this.db) {
+      await this.db.closeAsync();
+      this.db = null;
+    }
+    await SQLite.deleteDatabaseAsync('pookie.db').catch(() => undefined);
+    await this.kv.delete(DB_KEY_STORE);
+  }
+}

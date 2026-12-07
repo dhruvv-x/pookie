@@ -106,6 +106,20 @@ export class MemoryDeviceStore implements DeviceStore {
     const d = this.devices.get(id);
     if (d) d.lastSeenAt = now;
   }
+  async setPushToken(id: string, token: string | null) {
+    const d = this.devices.get(id);
+    if (!d || d.revokedAt) return false;
+    if (token === null) {
+      delete d.fcmToken;
+      return true;
+    }
+    for (const other of this.devices.values()) if (other.id !== id && other.fcmToken === token) delete other.fcmToken;
+    d.fcmToken = token;
+    return true;
+  }
+  async clearPushToken(token: string) {
+    for (const d of this.devices.values()) if (d.fcmToken === token) delete d.fcmToken;
+  }
 }
 
 export class MemoryRefreshStore implements RefreshStore {
