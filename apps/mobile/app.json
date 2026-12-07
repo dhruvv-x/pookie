@@ -18,12 +18,25 @@
       "expo-router",
       [
         "expo-build-properties",
-        { "android": { "usesCleartextTraffic": true } }
+        {
+          "android": {
+            "usesCleartextTraffic": true
+          }
+        }
       ],
       [
         "@react-native-google-signin/google-signin",
-        { "iosUrlScheme": "com.googleusercontent.apps.427167466897-r9rggomqoppggktk5hik88c7mhf9bdlj" }
+        {
+          "iosUrlScheme": "com.googleusercontent.apps.427167466897-r9rggomqoppggktk5hik88c7mhf9bdlj"
+        }
       ]
-    ]
+    ],
+    "extra": {
+      "router": {},
+      "eas": {
+        "projectId": "d957035c-878c-4dd7-a47c-223283f5ce29"
+      }
+    },
+    "owner": "dhruvv-x"
   }
 }
