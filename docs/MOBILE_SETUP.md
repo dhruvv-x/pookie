@@ -1,4 +1,4 @@
-# Mobile setup (Phase 2b) - Hinglish walkthrough
+# Mobile setup - Hinglish walkthrough
 
 Folder aur terminal har step mein likha hai. Sab commands **PowerShell** mein chalao.
 Repo folder = `C:\Users\dhruv\Downloads\pookie-phase1` (neeche "REPO").
@@ -11,7 +11,7 @@ pnpm mobile:align          # Expo apne SDK ke hisaab se sahi library versions se
 pnpm install
 pnpm typecheck; pnpm lint; pnpm test
 git add -A
-git commit -m "Phase 2b: mobile shell + auth"
+git commit -m "setup: install and align versions"
 ```
 `pnpm-lock.yaml` badalti hai, isliye usse bhi commit karo (CI aur EAS dono ko chahiye).
 
@@ -96,7 +96,7 @@ Phone par installed **Pookie** app kholo > Metro ka QR scan karo / URL daalo. `.
    Phone par Settings mein neeche kheencho (refresh) ya app background se wapas lao > login screen aana chahiye.
 4. Phir login karo > Settings > **Log out all devices** > login screen.
 5. Google se login (step 4 poora hone ke baad).
-6. `pnpm test` (server 70 tests + mobile tests) pass.
+6. `pnpm test` (shared + mobile + server, poori suite) pass.
 
 ## Phase 6: push notifications (wake-up pushes)
 Push pe sirf ek constant "sync" signal jaata hai (koi text / sender / chat id nahi). App jaagkar khud sync + decrypt karta hai.
@@ -115,3 +115,42 @@ eas build --profile development --platform android
 4. Server `.env` mein (optional) `EXPO_ACCESS_TOKEN=` aur `PUSH_ENABLED=true`. Server ko internet se `https://exp.host` tak jaana aana chahiye.
 5. Test: do phones/accounts, receiver app ko **kill** karo, dusre phone se message bhejo. "New encrypted message" aana chahiye.
    Emulator par push token nahi milta (sirf real device).
+
+## Kab nayi dev build chahiye, kab nahi
+- **Sirf `.ts` / `.tsx` badla** (screens, chat logic, crypto): nayi build NAHI chahiye. Metro reload kaafi hai.
+- **`apps/mobile/package.json` mein naya native package, ya `app.json` ke `plugins` / permissions badle:** nayi dev build chahiye
+  (`eas build --profile development --platform android`, folder `REPO\apps\mobile`).
+- `app.json` ke abhi ke plugins: `expo-router`, `expo-build-properties`, Google Sign-In, `expo-sqlite` (SQLCipher),
+  `expo-camera`, `expo-local-authentication`, `expo-notifications`.
+- Stickers / GIF (PROTOCOL section 25) platform ka `Image` use karte hain, naya native module nahi.
+- Phone par pure-JS crypto (`src/auth/cryptoCompat.ts`, PROTOCOL section 13) chalta hai, iske liye bhi nayi build nahi chahiye.
+
+## Har patch ke baad check (PowerShell, REPO folder)
+```powershell
+$steps = @(
+  @('lint','pnpm lint'),
+  @('shared build','pnpm --filter @pookie/shared build'),
+  @('shared test','pnpm --filter @pookie/shared test'),
+  @('mobile test','pnpm --filter @pookie/mobile test'),
+  @('mobile tsc','pnpm --filter @pookie/mobile exec tsc --noEmit'),
+  @('server tsc','pnpm --filter @pookie/server exec tsc --noEmit'),
+  @('server test','pnpm --filter @pookie/server test')
+)
+foreach ($s in $steps) {
+  Invoke-Expression $s[1]
+  if ($LASTEXITCODE -eq 0) { "PASS: $($s[0])" } else { "FAIL: $($s[0])" }
+}
+```
+Commit se pehle `git status --short` dekho: `.env` ya `google-services.json` staged nahi hone chahiye.
+
+## Phone test checklist (Phase 7 se 13)
+Unit tests in sab ko cover karte hain, par asli phone par inhe ek baar chalao:
+1. **Push:** receiver app kill karo, dusre phone se message bhejo (Phase 6 ka step 5).
+2. **App lock:** Settings mein on karo, app background se wapas lao, biometric maange.
+3. **QR / safety number:** chat > verify, dusre phone ka QR scan.
+4. **Group:** group banao, text, photo, contact, location bhejo; ek member hatao, baaki ko message jaaye.
+5. **Scheduled:** send-later preset se bhejo, time badlo, cancel karo (Settings > Scheduled).
+6. **Stickers / GIF:** built-in sticker bhejo, GIF save karke bhejo (animate hota hai ya nahi dekho), long-press se delete.
+7. **Prekey rotation (PROTOCOL section 26):** asli rotation 7 din mein hota hai. Test ke liye `PREKEY.rotateDays` ko
+   `packages/shared/src/constants.ts` mein temporarily chhota karo (jaise `0.001`), `pnpm --filter @pookie/shared build`
+   chalao, app dobara kholo, 2 messages bhejo/receive karo. Test ke baad value wapas `7` karo. Ye badlav commit mat karo.

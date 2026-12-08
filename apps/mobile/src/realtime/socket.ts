@@ -478,7 +478,9 @@ export class ChatService {
         await this.handleIncoming(res.messages);
         cursor = Math.max(cursor, ...res.messages.map((m) => m.seq));
       }
-      hasMore = res.hasMore && res.messages.length > 0;
+      // The server says "more" but sent nothing: the sync did NOT reach the end, so it is not finished (26.5).
+      if (res.hasMore && res.messages.length === 0) break;
+      hasMore = res.hasMore;
       if (!hasMore) finished = true;
     }
     // Retired prekey private keys go only after a sync that started late enough finished with hasMore = false (26.5).
