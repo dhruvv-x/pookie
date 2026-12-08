@@ -60,11 +60,11 @@ export class AuthService {
   private async withDevice(
     call: (device: RegisterDevice) => Promise<AuthResponse>,
   ): Promise<AuthResponse> {
-    const payload = async () =>
-      toRegisterDevice(
-        await this.d.identity.getOrCreate(),
-        this.d.deviceInfo(),
-      );
+    const payload = async () => {
+      const identity = await this.d.identity.getOrCreate();
+      const signedPrekey = await this.d.identity.prekeys.getOrCreateCurrent(identity);
+      return toRegisterDevice(identity, this.d.deviceInfo(), signedPrekey);
+    };
     try {
       return await call(await payload());
     } catch (err) {

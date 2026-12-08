@@ -1,4 +1,4 @@
-import type { Platform, RegisterDevice } from '@pookie/shared';
+import type { Platform, RegisterDevice, SignedPrekey } from '@pookie/shared';
 import { base64ToBytes, bytesToBase64 } from '../lib/base64';
 
 /** The few libsodium functions we use. Both react-native-libsodium and libsodium-wrappers provide them. */
@@ -53,6 +53,7 @@ export async function generateDeviceIdentity(sodium: SodiumApi): Promise<DeviceI
 export function toRegisterDevice(
   identity: DeviceIdentity,
   info: { name: string; platform: Platform },
+  signedPrekey?: SignedPrekey,
 ): RegisterDevice {
   return {
     deviceId: identity.deviceId,
@@ -61,6 +62,7 @@ export function toRegisterDevice(
     identityKey: identity.identityPublicKey,
     signingKey: identity.signingPublicKey,
     identityKeySignature: identity.identityKeySignature,
+    ...(signedPrekey ? { signedPrekey } : {}),
   };
 }
 

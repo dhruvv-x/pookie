@@ -945,6 +945,25 @@ export class LocalDatabase {
     await db.runAsync('INSERT OR REPLACE INTO meta (k, v) VALUES (?, ?)', ['blocked_v1', JSON.stringify([...new Set(ids)])]);
   }
 
+  // ---------------------------------------------------------------- Phase 13b: devices seen with a signed prekey (PROTOCOL.md 26.6)
+
+  async getPrekeySeen(): Promise<string[]> {
+    const db = await this.open();
+    const row = await db.getFirstAsync<{ v: string }>('SELECT v FROM meta WHERE k = ?', ['prekey_seen_v1']);
+    if (!row) return [];
+    try {
+      const parsed: unknown = JSON.parse(row.v);
+      return Array.isArray(parsed) ? parsed.filter((x): x is string => typeof x === 'string') : [];
+    } catch {
+      return [];
+    }
+  }
+
+  async setPrekeySeen(ids: string[]): Promise<void> {
+    const db = await this.open();
+    await db.runAsync('INSERT OR REPLACE INTO meta (k, v) VALUES (?, ?)', ['prekey_seen_v1', JSON.stringify([...new Set(ids)])]);
+  }
+
   // controls that arrived before their target message
   async addPendingControl(c: { clientId: string; target: string; conversationId: string; senderId: string; payloadJson: string; createdAt: string }): Promise<void> {
     const db = await this.open();

@@ -1,6 +1,7 @@
 import type { KeyValueStore } from '../lib/kvStore';
 import type { DeviceIdentity, SodiumApi } from './deviceCrypto';
 import { generateDeviceIdentity, parseDeviceIdentity } from './deviceCrypto';
+import { PrekeyStore } from './prekeys';
 
 export const DEVICE_KEY = 'pookie.device';
 
@@ -12,10 +13,13 @@ export class DeviceIdentityStore {
   private readonly store: KeyValueStore;
   private readonly getSodium: () => Promise<SodiumApi>;
   private pending: Promise<DeviceIdentity> | null = null;
+  /** Rotating signed prekeys of this device (docs/PROTOCOL.md section 26). Wiped together with the identity. */
+  readonly prekeys: PrekeyStore;
 
   constructor(store: KeyValueStore, getSodium: () => Promise<SodiumApi>) {
     this.store = store;
     this.getSodium = getSodium;
+    this.prekeys = new PrekeyStore(store, getSodium);
   }
 
   /** Existing identity, or a new one that is saved before it is returned. Concurrent calls share one result. */
@@ -37,6 +41,7 @@ export class DeviceIdentityStore {
   }
 
   async reset(): Promise<void> {
+    await this.prekeys.reset();
     try {
       await this.store.delete(DEVICE_KEY);
     } catch {

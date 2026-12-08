@@ -28,6 +28,7 @@ import {
 import type { ApiClient } from '../api/client';
 import { ApiError } from '../api/errors';
 import { uuidV4FromBytes, type DeviceIdentity } from '../auth/deviceCrypto';
+import { checkPrekeyDowngrade } from '../auth/prekeys';
 import type { DeviceIdentityStore } from '../auth/deviceIdentityStore';
 import {
   encryptEnvelopes,
@@ -239,7 +240,8 @@ export class ChatService {
     });
 
     sock.on('connect', () => {
-      void this.syncNow()
+      void this.rotatePrekeyIfDue()
+        .then(() => this.syncNow())
         .then(() => this.flushOutbox())
         .then(() => this.reconcileScheduled());
     });
@@ -440,8 +442,27 @@ export class ChatService {
     return this.syncInFlight;
   }
 
+  /** Section 26.5: rotate the signed prekey when it is 7 days old (checked after every connect). Never blocks the sync. */
+  private async rotatePrekeyIfDue(): Promise<void> {
+    try {
+      const myIdentity = await this.identity.getOrCreate();
+      await this.identity.prekeys.rotateIfDue(myIdentity, async (p) => {
+        try {
+          await this.api.request('PUT', '/api/devices/me/prekey', p);
+        } catch (err) {
+          // 409 prekey_id_reused: the server already has this id (an earlier upload was not confirmed locally). That is fine.
+          if (!(err instanceof ApiError && err.code === 'prekey_id_reused')) throw err;
+        }
+      });
+    } catch {
+      // offline or server error: it is tried again after the next connect
+    }
+  }
+
   private async runSync(): Promise<void> {
     if (!this.socket?.connected) return;
+    const syncStartedAt = Date.now();
+    let finished = false;
     const lastSeq = await this.db.getLastSeq();
     let cursor = Math.max(0, lastSeq - 20);
     let hasMore = true;
@@ -458,7 +479,10 @@ export class ChatService {
         cursor = Math.max(cursor, ...res.messages.map((m) => m.seq));
       }
       hasMore = res.hasMore && res.messages.length > 0;
+      if (!hasMore) finished = true;
     }
+    // Retired prekey private keys go only after a sync that started late enough finished with hasMore = false (26.5).
+    if (finished) await this.identity.prekeys.purge(syncStartedAt).catch(() => undefined);
     await this.purgeExpiredNow();
   }
 
@@ -494,6 +518,7 @@ export class ChatService {
           senderDeviceId: m.senderDevice,
           clientId: m.clientId,
           envelope: env,
+          prekeyLookup: (id) => this.identity.prekeys.find(id),
         });
         if (res.kind === 'signal') {
           await this.handleIncomingGroupSignal(m, res.data, myIdentity, me.id, previewsToRefresh);
@@ -701,6 +726,7 @@ export class ChatService {
       signature,
     };
 
+    await this.guardPrekeyDowngrade(targets, false);
     const byUser = new Map<string, TargetDevice[]>();
     for (const t of targets) {
       const list = byUser.get(t.userId) ?? [];
@@ -748,6 +774,7 @@ export class ChatService {
       ...(grp.description ? { description: grp.description } : {}),
       version: grp.infoVersion,
     };
+    await this.guardPrekeyDowngrade(targets, false);
     const byUser = new Map<string, TargetDevice[]>();
     for (const t of targets) {
       const list = byUser.get(t.userId) ?? [];
@@ -1745,6 +1772,7 @@ appActive: AppState.currentState === 'active',
         peerEmail: params.peerEmail,
         payload: params.payload,
         myIdentity,
+        useV2: false, // scheduled 1:1 messages stay v1 (PROTOCOL.md 26.6)
       });
       body = { kind: 'direct', to: params.peerUserId, envelopes, ...common };
     }
@@ -2025,6 +2053,19 @@ appActive: AppState.currentState === 'active',
   }
 
   /**
+   * Downgrade protection (PROTOCOL.md 26.6). Remembers which devices were listed WITH a signed prekey; a device that is
+   * later listed without one is refused (scheduled messages are v1 anyway and are not blocked).
+   */
+  private async guardPrekeyDowngrade(targets: ReadonlyArray<{ deviceId: string; signedPrekey?: unknown }>, scheduled: boolean): Promise<void> {
+    const seen = await this.db.getPrekeySeen();
+    const res = checkPrekeyDowngrade(seen, targets);
+    if (res.seen.length !== seen.length) await this.db.setPrekeySeen(res.seen);
+    if (res.offenders.length > 0 && !scheduled) {
+      throw new Error('Not sent: a device of this chat stopped using the newer encryption. This can mean the server is tampering with keys. Check the safety number.');
+    }
+  }
+
+  /**
    * One envelope per device of the recipient and per OTHER device of the sender (PROTOCOL.md section 3).
    * Shared by the normal send and by scheduling (section 24.1).
    */
@@ -2034,6 +2075,8 @@ appActive: AppState.currentState === 'active',
     peerEmail?: string;
     payload: PlaintextPayload;
     myIdentity: DeviceIdentity;
+    /** false for scheduled messages: identity-key envelopes only (PROTOCOL.md 26.6) */
+    useV2?: boolean;
   }) {
     const targets: TargetDevice[] = [];
     if (params.peerEmail) {
@@ -2060,15 +2103,18 @@ appActive: AppState.currentState === 'active',
           identityKey: d.identityKey,
           signingKey: d.signingKey,
           identityKeySignature: d.identityKeySignature,
+          ...(d.signedPrekey ? { signedPrekey: d.signedPrekey } : {}),
         });
       }
     }
 
+    await this.guardPrekeyDowngrade(targets, params.useV2 === false);
     const envelopes = await encryptEnvelopes({
       senderIdentity: params.myIdentity,
       recipients: targets,
       clientId: params.clientId,
       payload: params.payload,
+      ...(params.useV2 === false ? { useV2: false } : {}),
     });
     return envelopes;
   }
@@ -2106,7 +2152,7 @@ appActive: AppState.currentState === 'active',
     );
 
     if (!ack.ok) {
-      if (ack.error === 'device_set_changed' && params.attempt < 2) {
+      if ((ack.error === 'device_set_changed' || ack.error === 'prekey_stale') && params.attempt < 2) {
         return this.transmitDirectPayload({ ...params, attempt: params.attempt + 1 });
       }
       throw new Error(ack.error);

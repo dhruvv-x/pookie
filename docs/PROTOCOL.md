@@ -983,6 +983,10 @@ bounds how long a sender with an old device list can keep using a retired prekey
   (the server accepts no new message for it after 24 h, the extra hour covers clock differences) and (b) an inbox sync
   that STARTED after (a) has finished with `hasMore = false`, so every message encrypted to it was fetched and
   decrypted. A device that stays offline keeps the key until it has synced. Deleting is final and local.
+- **Crash safety.** The new key pair is saved as `pending` BEFORE the upload. A `pending` key can already decrypt, so a
+  message sent to it is never lost if the app dies between the upload and the local save. After a confirmed upload (or
+  `409 prekey_id_reused`, meaning the server already has that id) it becomes current and the old key is retired.
+  A failed upload is tried again after the next connect, with the SAME pending key.
 - Logout or "wipe" removes all prekey private keys.
 
 ### 26.6 Which messages use it

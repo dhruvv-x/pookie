@@ -8,6 +8,7 @@ import { createMemoryStore } from '../lib/kvStore';
 import { makeFakeSodium, makeTokens, makeUser } from '../testing/helpers';
 import { AuthService } from './authService';
 import { DEVICE_KEY, DeviceIdentityStore } from './deviceIdentityStore';
+import { PREKEY_KEY } from './prekeys';
 import { SESSION_KEY, SessionManager } from './session';
 
 function authResponse(n: number): AuthResponse {
@@ -50,6 +51,12 @@ describe('AuthService login / register', () => {
     const sent = JSON.stringify(calls[0]?.body);
     expect(sent.includes(identity.identitySecretKey)).toBe(false);
     expect(sent.includes(identity.signingSecretKey)).toBe(false);
+
+    // Phase 13b: the registration carries the PUBLIC signed prekey (id 1), never its private half
+    const device = (body as { device: { signedPrekey?: { id: number } } }).device;
+    expect(device.signedPrekey?.id).toBe(1);
+    const prekeys = JSON.parse((await store.get(PREKEY_KEY)) ?? '{}') as { current: { secretKey: string } };
+    expect(sent.includes(prekeys.current.secretKey)).toBe(false);
 
     const saved = JSON.parse((await store.get(SESSION_KEY)) ?? '{}') as { refreshToken: string; serverDeviceId: string };
     expect(saved.refreshToken).toBe(makeTokens(1).refreshToken);

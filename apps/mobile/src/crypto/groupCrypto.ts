@@ -10,8 +10,7 @@ import {
   type PlaintextPayload,
 } from '@pookie/shared';
 import type { DeviceIdentity } from '../auth/deviceCrypto';
-import type { TargetDevice } from '../auth/messageCrypto';
-import { getSodium } from '../auth/sodium';
+import { decryptEnvelopeBytes, encryptBytesForTargets, type PrekeyLookup, type TargetDevice } from '../auth/messageCrypto';
 import { base64ToBytes, bytesToBase64 } from '../lib/base64';
 import {
   createReceiveChain,
@@ -70,46 +69,17 @@ export function decryptGroupPayloadWithSodium(sodium: Pick<GroupSodium, 'crypto_
   if (!res.success) throw new Error('invalid_group_payload');
   return { nextChain, payload: res.data };
 }
-function concatBytes(...arrays: Uint8Array[]): Uint8Array {
-  const total = arrays.reduce((sum, a) => sum + a.length, 0);
-  const out = new Uint8Array(total);
-  let offset = 0;
-  for (const a of arrays) { out.set(a, offset); offset += a.length; }
-  return out;
-}
-function hkdfSha256Sync(sodium: Pick<GroupSodium, 'crypto_auth_hmacsha256'>, ikm: Uint8Array, salt: Uint8Array, info: Uint8Array): Uint8Array {
-  const prk = sodium.crypto_auth_hmacsha256(ikm, salt);
-  return sodium.crypto_auth_hmacsha256(concatBytes(info, new Uint8Array([0x01])), prk).slice(0, 32);
-}
 export async function encryptGroupSignalEnvelopes(params: { senderIdentity: DeviceIdentity; recipients: TargetDevice[]; clientId: string; signal: GroupSignal }): Promise<Envelope[]> {
-  const sodium = (await getSodium()) as unknown as GroupSodium;
-  await sodium.ready;
-  const plaintextBytes = encoder.encode(JSON.stringify(params.signal));
-  const infoBytes = encoder.encode('pookie-v1-msg');
-  const envelopes: Envelope[] = [];
-  for (const target of params.recipients) {
-    if (target.deviceId === params.senderIdentity.deviceId) continue;
-    const targetIdentityPk = base64ToBytes(target.identityKey);
-    if (!sodium.crypto_sign_verify_detached(base64ToBytes(target.identityKeySignature), targetIdentityPk, base64ToBytes(target.signingKey))) {
-      throw new Error('Invalid device key signature for device ' + target.deviceId);
-    }
-    const eph = sodium.crypto_box_keypair();
-    const shared = sodium.crypto_scalarmult(eph.privateKey, targetIdentityPk);
-    const key = hkdfSha256Sync(sodium, shared, concatBytes(eph.publicKey, targetIdentityPk), infoBytes);
-    const nonce = sodium.randombytes_buf(24);
-    const ad = encoder.encode(params.senderIdentity.deviceId + target.deviceId + params.clientId);
-    const ciphertext = sodium.crypto_aead_xchacha20poly1305_ietf_encrypt(plaintextBytes, ad, null, nonce, key);
-    envelopes.push({ deviceId: target.deviceId, ephemeralPublicKey: bytesToBase64(eph.publicKey), nonce: bytesToBase64(nonce), ciphertext: bytesToBase64(ciphertext) });
-  }
-  return envelopes;
+  // Sender-key distribution travels in normal 1:1 envelopes, so it gets v2 (prekey) envelopes automatically (PROTOCOL.md 26.6).
+  return encryptBytesForTargets({
+    senderDeviceId: params.senderIdentity.deviceId,
+    recipients: params.recipients,
+    clientId: params.clientId,
+    plaintext: encoder.encode(JSON.stringify(params.signal)),
+  });
 }
-export async function decryptAnyDirectEnvelope(params: { myIdentity: DeviceIdentity; senderDeviceId: string; clientId: string; envelope: Envelope }): Promise<{ kind: 'payload'; data: PlaintextPayload } | { kind: 'signal'; data: GroupSignal }> {
-  const sodium = (await getSodium()) as unknown as GroupSodium;
-  await sodium.ready;
-  const shared = sodium.crypto_scalarmult(base64ToBytes(params.myIdentity.identitySecretKey), base64ToBytes(params.envelope.ephemeralPublicKey));
-  const key = hkdfSha256Sync(sodium, shared, concatBytes(base64ToBytes(params.envelope.ephemeralPublicKey), base64ToBytes(params.myIdentity.identityPublicKey)), encoder.encode('pookie-v1-msg'));
-  const ad = encoder.encode(params.senderDeviceId + params.myIdentity.deviceId + params.clientId);
-  const plainBytes = sodium.crypto_aead_xchacha20poly1305_ietf_decrypt(null, base64ToBytes(params.envelope.ciphertext), ad, base64ToBytes(params.envelope.nonce), key);
+export async function decryptAnyDirectEnvelope(params: { myIdentity: DeviceIdentity; senderDeviceId: string; clientId: string; envelope: Envelope; prekeyLookup?: PrekeyLookup | undefined }): Promise<{ kind: 'payload'; data: PlaintextPayload } | { kind: 'signal'; data: GroupSignal }> {
+  const plainBytes = await decryptEnvelopeBytes(params);
   const parsed: unknown = JSON.parse(decoder.decode(plainBytes));
   const sigRes = groupSignalSchema.safeParse(parsed);
   if (sigRes.success) return { kind: 'signal', data: sigRes.data };
