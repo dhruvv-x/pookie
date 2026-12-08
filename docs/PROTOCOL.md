@@ -119,6 +119,18 @@ interface (local disk now, S3/R2 later). The v1 client encrypts the whole file w
 XChaCha20-Poly1305 call (key + nonce inside the E2EE payload); chunked secretstream, thumbnails and
 resumable multipart upload from the list above are a later upgrade.
 
+**Group media.** In a group chat the blob is uploaded with `POST /api/media/upload?groupId=<id>` instead of
+`?peerId=<id>`. Exactly one of `peerId` and `groupId` must be given (otherwise `400`).
+- The uploader must be an ACTIVE member of the group, otherwise `404 Group not found` (so non-members cannot probe
+  group ids). The server stores `Media.group = <id>` and `allowedUsers = [uploader]`.
+- `GET /api/media/:id` is allowed for users in `allowedUsers` and, when `Media.group` is set, for every CURRENT
+  active member of that group. Membership is checked at download time, so a member who was removed or left loses
+  access to the blob immediately. A member added later may fetch the ciphertext but cannot decrypt it: `fileKey` and
+  `nonce` exist only inside group messages of epochs they hold no key for (section 19).
+- `fileKey` and `nonce` travel inside the group-encrypted `media` payload (section 19), never to the server.
+- The server learns nothing new: it already knows the group id and member list (section 19) and sees blob size and
+  upload/download timing (above).
+
 ## 9. Scheduled messages
 
 Encrypted on the device at schedule time and stored as ciphertext (`ScheduledMessage`); the server releases it at
@@ -494,6 +506,10 @@ Message `i` (index starts at 0 in every epoch):
 - Skipped keys: if `i` is ahead of the chain, the keys in between are stored (at most
   `LIMITS.maxSkippedKeys`, oldest evicted). A key is used once. `i` older than the chain without a stored
   key is a replay and is dropped. A gap larger than the limit is dropped.
+- Attachments: `media`, `contact` and `location` payloads are valid in groups, as are polls. The media blob is
+  uploaded with `?groupId=` (section 8) and its key travels in the group ciphertext. Forwarding a message into a
+  group uses the same path (the origin is not disclosed). The chat's disappearing timer is stamped into `ttl`
+  inside the payload, exactly as in 1:1 chats (section 18.4).
 - A message that arrives before the sender's `skd` (or for an epoch the receiver has no key for) is
   stored encrypted in a local "parked" table and retried when the `skd` arrives.
 - The sending device does not decrypt its own message (it already has the plaintext). Its other devices

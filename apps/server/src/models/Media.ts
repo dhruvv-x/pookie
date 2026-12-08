@@ -19,6 +19,8 @@ const mediaSchema = new Schema(
     uploadedParts: { type: [{ partNumber: Number, etag: String }], default: [], _id: false },
     /** users allowed to get a signed download URL (sender + recipients) */
     allowedUsers: { type: [Schema.Types.ObjectId], default: [], index: true },
+    /** group media: every CURRENT active member of this group may download (PROTOCOL.md section 8) */
+    group: { type: Schema.Types.ObjectId, ref: 'Group', index: true },
     /** SHA-256 (hex) of the ciphertext, for integrity checks */
     sha256: { type: String },
     expiresAt: { type: Date },

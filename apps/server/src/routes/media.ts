@@ -7,17 +7,20 @@ import { makeLimiter } from '../middleware/rateLimit';
 import { Media } from '../models/Media';
 import type { AuthDeps } from '../services/auth';
 import type { BlobStore } from '../services/blobStore';
+import { canAccessMedia, planMediaUpload } from '../services/mediaAccess';
+import type { GroupStore } from '../stores/types';
 import { badRequest, forbidden, notFound } from '../utils/errors';
 
 export interface MediaDeps {
   blobs: BlobStore;
+  groups: GroupStore;
   retentionDays: number;
 }
 
 /**
  * Encrypted media blobs (PROTOCOL section 8). The body is ciphertext produced on the device; the
  * file key and nonce travel inside the E2EE message, never here. Access is limited to
- * Media.allowedUsers = uploader + the chosen peer.
+ * Media.allowedUsers = uploader + the chosen peer, or (group media) the uploader + every current member of Media.group.
  */
 export function createMediaRouter(auth: AuthDeps, media: MediaDeps): Router {
   const router = Router();
@@ -32,12 +35,14 @@ export function createMediaRouter(auth: AuthDeps, media: MediaDeps): Router {
     express.raw({ type: 'application/octet-stream', limit: LIMITS.maxMediaBytes }),
     async (req, res) => {
       const ctx = getAuth(req);
-      const peerId = typeof req.query.peerId === 'string' ? req.query.peerId : '';
-      if (!isValidObjectId(peerId)) throw badRequest('peerId is required');
+      const peerId = typeof req.query.peerId === 'string' ? req.query.peerId : undefined;
+      const groupId = typeof req.query.groupId === 'string' ? req.query.groupId : undefined;
+      if (peerId !== undefined && !isValidObjectId(peerId)) throw badRequest('peerId is invalid');
+      if (groupId !== undefined && !isValidObjectId(groupId)) throw badRequest('groupId is invalid');
       const body: unknown = req.body;
       if (!Buffer.isBuffer(body) || body.length === 0) throw badRequest('Empty upload');
       if (body.length > LIMITS.maxMediaBytes) throw badRequest('File too large');
-      if (peerId !== ctx.userId && !(await auth.users.findById(peerId))) throw notFound('Recipient not found');
+      const plan = await planMediaUpload({ userId: ctx.userId, peerId, groupId, groups: media.groups, users: auth.users });
 
       const objectKey = await media.blobs.put(body);
       try {
@@ -47,7 +52,8 @@ export function createMediaRouter(auth: AuthDeps, media: MediaDeps): Router {
           size: body.length,
           status: 'complete',
           sha256: createHash('sha256').update(body).digest('hex'),
-          allowedUsers: peerId === ctx.userId ? [ctx.userId] : [ctx.userId, peerId],
+          allowedUsers: plan.allowedUsers,
+          ...(plan.group ? { group: plan.group } : {}),
           expiresAt: new Date(Date.now() + media.retentionDays * 86_400_000),
         });
         res.status(201).json({ mediaId: String(doc._id), sizeBytes: body.length });
@@ -64,7 +70,7 @@ export function createMediaRouter(auth: AuthDeps, media: MediaDeps): Router {
     if (!isValidObjectId(id)) throw notFound('Media not found');
     const doc = await Media.findById(id);
     if (!doc || doc.status !== 'complete') throw notFound('Media not found');
-    if (!doc.allowedUsers.some((u) => String(u) === ctx.userId)) throw forbidden('No access to this media');
+    if (!(await canAccessMedia(doc, ctx.userId, media.groups))) throw forbidden('No access to this media');
     const bytes = await media.blobs.get(doc.objectKey);
     if (!bytes) throw notFound('Media not found');
     res.setHeader('Content-Type', 'application/octet-stream');

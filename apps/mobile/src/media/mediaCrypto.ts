@@ -3,6 +3,7 @@ import type { SessionManager } from '../auth/session';
 import { getSodium } from '../auth/sodium';
 import { base64ToBytes, bytesToBase64 } from '../lib/base64';
 import { config } from '../lib/config';
+import { mediaUploadQuery, type MediaTarget } from './mediaTarget';
 
 export interface EncryptedMediaDescriptor {
   mediaId: string;
@@ -17,7 +18,8 @@ export interface EncryptedMediaDescriptor {
 
 export async function encryptAndUploadMedia(params: {
   session: SessionManager;
-  peerUserId: string;
+  /** one peer (1:1 chat) or a group (PROTOCOL.md section 8) */
+  target: MediaTarget;
   localUri: string;
   mediaKind: 'image' | 'video' | 'audio' | 'file';
   mime: string;
@@ -44,7 +46,7 @@ export async function encryptAndUploadMedia(params: {
   const cipherBytes = sodium.crypto_aead_xchacha20poly1305_ietf_encrypt(plainBytes, null, null, nonce, fileKey);
 
   const token = await params.session.getFreshAccessToken();
-  const res = await fetch(`${config.apiUrl}/api/media/upload?peerId=${encodeURIComponent(params.peerUserId)}`, {
+  const res = await fetch(`${config.apiUrl}/api/media/upload?${mediaUploadQuery(params.target)}`, {
     method: 'POST',
     headers: {
       Authorization: `Bearer ${token}`,

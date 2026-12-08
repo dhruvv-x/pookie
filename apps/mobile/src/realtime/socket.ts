@@ -49,6 +49,7 @@ import {
   encryptAndUploadMedia,
   type EncryptedMediaDescriptor,
 } from '../media/mediaCrypto';
+import { isGroupConversationId, mediaTargetFor } from '../media/mediaTarget';
 import { shouldNotify } from '../push/policy';
 import { computeNumber, deriveSafetyView, keySetOf, showKeyChangeBanner, type SafetyView } from '../chat/peerSafety';
 import type { BlockedUser, ReportUserInput } from '@pookie/shared';
@@ -1407,7 +1408,7 @@ appActive: AppState.currentState === 'active',
     }
     const payload: ContentPayload =
       base.type === 'location' ? { ...base, liveUntil: undefined, label: base.label === 'Live Location' ? 'Location' : base.label } : base;
-    await this.sendDirectPayload({ ...common, payload });
+    await this.sendContentPayload({ ...common, payload });
   }
 
   // ------------------------------------------------------------------ sending
@@ -1579,14 +1580,14 @@ appActive: AppState.currentState === 'active',
   }): Promise<void> {
     const desc = await encryptAndUploadMedia({
       session: this.session,
-      peerUserId: params.peerUserId,
+      target: mediaTargetFor(params.conversationId, params.peerUserId),
       localUri: params.localUri,
       mediaKind: params.mediaKind,
       mime: params.mime,
       name: params.name,
       durationMs: params.durationMs,
     });
-    await this.sendDirectPayload({
+    await this.sendContentPayload({
       conversationId: params.conversationId,
       peerUserId: params.peerUserId,
       peerEmail: params.peerEmail,
@@ -1600,6 +1601,30 @@ appActive: AppState.currentState === 'active',
         ...(params.replyTo ? { replyTo: params.replyTo } : {}),
       },
     });
+  }
+
+  /**
+   * Sends a content payload (media, contact, location, ...) to any chat. A group chat goes through the group channel
+   * (PROTOCOL.md section 19), a 1:1 chat through the per-device envelopes (section 3). The chat's disappearing timer
+   * is stamped into the payload either way.
+   */
+  async sendContentPayload(params: {
+    conversationId: string;
+    peerUserId: string;
+    peerEmail?: string;
+    peerName: string;
+    payload: ContentPayload;
+  }): Promise<void> {
+    if (!isGroupConversationId(params.conversationId)) {
+      await this.sendDirectPayload(params);
+      return;
+    }
+    const conv = await this.db.getConversation(params.conversationId);
+    const payload: ContentPayload =
+      params.payload.ttl === undefined && conv && conv.disappearSeconds > 0
+        ? { ...params.payload, ttl: conv.disappearSeconds }
+        : params.payload;
+    await this.sendGroupPayload(params.conversationId.slice(2), payload);
   }
 
   /** Stores the message locally first (optimistic, works offline) and then tries to send it. */

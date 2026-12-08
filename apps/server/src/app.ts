@@ -77,16 +77,21 @@ export function createApp(deps: AuthDeps = buildDeps(), extra?: { groups?: Group
 
   app.use('/api/auth', createAuthRouter(deps));
   app.use('/api/devices', createDevicesRouter(deps));
+  const groupStore = extra?.groups ?? createMongoGroupStore();
   app.use(
     '/api/media',
-    createMediaRouter(deps, { blobs: createDiskBlobStore(env.MEDIA_DIR), retentionDays: env.MESSAGE_RETENTION_DAYS }),
+    createMediaRouter(deps, {
+      blobs: createDiskBlobStore(env.MEDIA_DIR),
+      groups: groupStore,
+      retentionDays: env.MESSAGE_RETENTION_DAYS,
+    }),
   );
   app.use(
     '/api/users',
     createUsersRouter(deps, { blocks: createMongoBlockStore(), reports: createMongoReportStore() }),
   );
   app.use('/api/users', createPrivacyRouter(deps));
-  app.use('/api/groups', createGroupsRouter(deps, { groups: extra?.groups ?? createMongoGroupStore(), users: deps.users, devices: deps.devices ?? createMongoDeviceStore(), messages: extra?.messages ?? createMongoMessageStore() }));
+  app.use('/api/groups', createGroupsRouter(deps, { groups: groupStore, users: deps.users, devices: deps.devices ?? createMongoDeviceStore(), messages: extra?.messages ?? createMongoMessageStore() }));
 
   app.use(
     '/api/scheduled',

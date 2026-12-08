@@ -567,7 +567,7 @@ export default function ChatScreen() {
         onPress: () => { setAttachOpen(false); void (async () => {
           try {
             const c = await pickFirstContact();
-            if (c) await chatService.sendDirectPayload({ conversationId, peerUserId: conv.peerUserId, peerEmail: conv.peerEmail || undefined, peerName: conv.peerName, payload: { v: 1, type: 'contact', ...c } });
+            if (c) await chatService.sendContentPayload({ conversationId, peerUserId: conv.peerUserId, peerEmail: conv.peerEmail || undefined, peerName: conv.peerName, payload: { v: 1, type: 'contact', ...c } });
           } catch (e) { setSendError(describeError(e)); }
         })(); },
       },
@@ -577,7 +577,7 @@ export default function ChatScreen() {
         onPress: () => { setAttachOpen(false); void (async () => {
           try {
             const coords = await getCurrentCoords();
-            await chatService.sendDirectPayload({ conversationId, peerUserId: conv.peerUserId, peerEmail: conv.peerEmail || undefined, peerName: conv.peerName, payload: { v: 1, type: 'location', ...coords, label: 'Current Location' } });
+            await chatService.sendContentPayload({ conversationId, peerUserId: conv.peerUserId, peerEmail: conv.peerEmail || undefined, peerName: conv.peerName, payload: { v: 1, type: 'location', ...coords, label: 'Current Location' } });
           } catch (e) { setSendError(describeError(e)); }
         })(); },
       },
@@ -588,12 +588,12 @@ export default function ChatScreen() {
           try {
             const coords = await getCurrentCoords();
             const liveUntil = new Date(Date.now() + 15 * 60_000).toISOString();
-            await chatService.sendDirectPayload({ conversationId, peerUserId: conv.peerUserId, peerEmail: conv.peerEmail || undefined, peerName: conv.peerName, payload: { v: 1, type: 'location', ...coords, label: 'Live Location', liveUntil } });
+            await chatService.sendContentPayload({ conversationId, peerUserId: conv.peerUserId, peerEmail: conv.peerEmail || undefined, peerName: conv.peerName, payload: { v: 1, type: 'location', ...coords, label: 'Live Location', liveUntil } });
           } catch (e) { setSendError(describeError(e)); }
         })(); },
       },
   ];
-  const attachActions: ListAction[] = isGroupChat ? [pollAction] : [pollAction, ...directAttachActions];
+  const attachActions: ListAction[] = [pollAction, ...directAttachActions];
 
   const sendPollDraft = async (draftPoll: { question: string; options: string[]; multi: boolean }) => {
     try {
