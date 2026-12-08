@@ -25,6 +25,34 @@ export interface RealtimeDeps {
 export const userRoom = (userId: string): string => `user:${userId}`;
 export const deviceRoom = (deviceDbId: string): string => `device:${deviceDbId}`;
 
+/** The notifier that talks to the connected sockets. Also used by the scheduled-message worker. */
+export function createIoNotifier(io: Server<ClientToServerEvents, ServerToClientEvents>): Notifier {
+  return {
+    newMessage(userId, message, exceptDeviceDbId) {
+      const target = io.to(userRoom(userId));
+      (exceptDeviceDbId ? target.except(deviceRoom(exceptDeviceDbId)) : target).emit('message:new', message);
+    },
+    status(userId, p) {
+      io.to(userRoom(userId)).emit('message:status', p);
+    },
+    typing(userId, p) {
+      io.to(userRoom(userId)).emit('typing', p);
+    },
+    groupChanged(userId, p) {
+      io.to(userRoom(userId)).emit('group:changed', p);
+    },
+    scheduleChanged(userId, p) {
+      io.to(userRoom(userId)).emit('schedule:update', p);
+    },
+    sessionRevoked(deviceDbId, reason) {
+      const room = deviceRoom(deviceDbId);
+      io.to(room).emit('session:revoked', { reason });
+      // give the packet a moment to flush, then close every socket of that device (on all instances)
+      setTimeout(() => io.in(room).disconnectSockets(true), 250).unref();
+    },
+  };
+}
+
 /**
  * Socket.IO on the same HTTP server (+ Redis adapter so several instances share rooms).
  * Every socket joins `user:<id>` and `device:<dbId>`. Returns the server (for shutdown).
@@ -42,27 +70,7 @@ export function initSockets(httpServer: http.Server, deps: RealtimeDeps): Server
   const sub = pub.duplicate();
   io.adapter(createAdapter(pub, sub));
 
-  const notifier: Notifier = {
-    newMessage(userId, message, exceptDeviceDbId) {
-      const target = io.to(userRoom(userId));
-      (exceptDeviceDbId ? target.except(deviceRoom(exceptDeviceDbId)) : target).emit('message:new', message);
-    },
-    status(userId, p) {
-      io.to(userRoom(userId)).emit('message:status', p);
-    },
-    typing(userId, p) {
-      io.to(userRoom(userId)).emit('typing', p);
-    },
-    groupChanged(userId, p) {
-      io.to(userRoom(userId)).emit('group:changed', p);
-    },
-    sessionRevoked(deviceDbId, reason) {
-      const room = deviceRoom(deviceDbId);
-      io.to(room).emit('session:revoked', { reason });
-      // give the packet a moment to flush, then close every socket of that device (on all instances)
-      setTimeout(() => io.in(room).disconnectSockets(true), 250).unref();
-    },
-  };
+  const notifier = createIoNotifier(io);
 
   onSessionRevoked((e) => notifier.sessionRevoked(e.deviceDbId, e.reason ?? 'logout'));
 

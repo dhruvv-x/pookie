@@ -1,6 +1,8 @@
 import http from 'node:http';
 import { createApp } from './app';
-import { initSockets } from './realtime/sockets';
+import { createIoNotifier, initSockets } from './realtime/sockets';
+import { startScheduler } from './services/scheduler';
+import { createMongoScheduledStore } from './stores/mongo';
 import { buildDeps, buildRealtimeDeps } from './services/container';
 import { connectDB, disconnectDB } from './config/db';
 import { getEnv } from './config/env';
@@ -19,12 +21,19 @@ async function start(): Promise<void> {
   const deps = buildDeps();
   const app = createApp(deps);
   const server = http.createServer(app);
-  const io = initSockets(server, buildRealtimeDeps(deps));
+  const realtimeDeps = buildRealtimeDeps(deps);
+  const io = initSockets(server, realtimeDeps);
+  // Releases scheduled messages when they are due (PROTOCOL.md section 24).
+  const scheduler = startScheduler({
+    scheduled: createMongoScheduledStore(),
+    messaging: { ...realtimeDeps.messaging, notifier: createIoNotifier(io) },
+  });
 
   server.listen(env.PORT, () => logger.info(`pookie server listening on :${env.PORT}`));
 
   const shutdown = (signal: string) => {
     logger.info({ signal }, 'shutting down');
+    scheduler.stop();
     void io.close(); // closes sockets and the http server
     server.close(async () => {
       await Promise.allSettled([disconnectDB(), disconnectRedis()]);

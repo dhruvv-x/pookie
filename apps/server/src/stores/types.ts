@@ -6,6 +6,7 @@ import type {
   MessageClass,
   RegisterDevice,
   ReportReason,
+  ScheduleStatus,
   WireMessage,
 } from '@pookie/shared';
 
@@ -197,4 +198,59 @@ export interface NewReport {
 
 export interface ReportStore {
   create(report: NewReport): Promise<{ id: string }>;
+}
+
+// ---- scheduled messages (Phase 11b) ----
+export interface NewScheduled {
+  owner: string;
+  /** client uuid of the device that encrypted it */
+  senderDevice: string;
+  clientId: string;
+  kind: 'direct' | 'group';
+  to?: string;
+  group?: string;
+  class: 'text' | 'media';
+  envelopes?: Envelope[];
+  groupPayload?: GroupPayload;
+  expiresInSeconds?: number;
+  scheduledFor: Date;
+}
+
+export interface ScheduledRecord extends NewScheduled {
+  id: string;
+  status: ScheduleStatus;
+  failureReason?: string;
+  sentAt?: Date;
+  attempts: number;
+  lockedUntil?: Date;
+  createdAt: Date;
+  updatedAt: Date;
+}
+
+export interface ScheduledStore {
+  /** Idempotent on (owner, clientId): a retry returns the existing item with created=false. */
+  create(n: NewScheduled): Promise<{ record: ScheduledRecord; created: boolean }>;
+  find(owner: string, clientId: string): Promise<ScheduledRecord | null>;
+  /** every pending item plus finished ones changed since `since`, by scheduledFor */
+  listRecent(owner: string, since: Date): Promise<ScheduledRecord[]>;
+  countPending(owner: string): Promise<number>;
+  /** pending and not being sent right now; null otherwise */
+  replace(
+    owner: string,
+    clientId: string,
+    fields: Pick<NewScheduled, 'class' | 'scheduledFor'> &
+      Partial<Pick<NewScheduled, 'envelopes' | 'groupPayload' | 'expiresInSeconds'>>,
+    now: Date,
+  ): Promise<ScheduledRecord | null>;
+  /** pending to cancelled (ciphertext deleted). Returns the record in whatever state it is, null when unknown. */
+  cancel(owner: string, clientId: string): Promise<ScheduledRecord | null>;
+  /** atomically leases ONE due pending item */
+  claimDue(now: Date, leaseMs: number): Promise<ScheduledRecord | null>;
+  /** sent: ciphertext deleted */
+  markSent(id: string, now: Date): Promise<void>;
+  /** failed: ciphertext deleted */
+  markFailed(id: string, reason: string, now: Date): Promise<void>;
+  retryLater(id: string, attempts: number, at: Date): Promise<void>;
+  /** deletes finished items last changed before `before` */
+  purgeFinished(before: Date): Promise<number>;
 }

@@ -121,19 +121,8 @@ resumable multipart upload from the list above are a later upgrade.
 
 ## 9. Scheduled messages
 
-Encrypted on the device at schedule time and stored as ciphertext
-(`ScheduledMessage`); BullMQ releases it at `scheduledFor`.
-Edit = client uploads a new ciphertext (old job removed). Cancel = status
-`cancelled`.
-
-Edge cases:
-- **Direct:** if the recipient added/removed a device since scheduling, the
-  envelope set is stale. At release time the server checks the device set; on
-  mismatch it marks the job `failed` (reason `device_set_changed`) and the
-  client is notified to re-encrypt and reschedule (v1: user-visible failure).
-- **Group:** if `senderKeyEpoch` changed since scheduling (a member was
-  removed) the ciphertext is under a rotated key and MUST NOT be sent. Same
-  handling: `failed` with `epoch_changed`.
+Encrypted on the device at schedule time and stored as ciphertext (`ScheduledMessage`); the server releases it at
+`scheduledFor` through the normal send path. Details, endpoints and failure handling: section 24.
 
 ## 10. Push notifications
 
@@ -216,6 +205,7 @@ numbers. Verification covers the keys at the time of the comparison.
 | That a `control` message was sent (and when) | not whether it is an edit, delete, reaction or timer change |
 | Presence/typing (ephemeral, to shared-chat users only) | |
 | Block list | |
+| A scheduled message: recipient or group, class, size and the release time, until it is sent, cancelled or failed | the text and the ciphertext are deleted when it is done (section 24) |
 | Reports: only what the reporter chose to attach | |
 
 NOT visible: message text, media content, voice, polls, locations, reactions,
@@ -730,3 +720,56 @@ one vote per user still holds because the voter id is server-stamped. There is n
 
 **What the server learns.** Nothing new: that a `text` message and later `control` messages exist (section 12). It cannot
 tell a poll or a vote from any other `text` or `control` message.
+
+## 24. Scheduled messages (Phase 11b)
+
+A message can be written now and delivered later, also while the phone is off. The phone encrypts it exactly like a
+normal message (section 3 for 1:1, section 19 for groups) and hands the ciphertext to the server, which only holds it
+until the release time. Only content can be scheduled (`text`, `media`), never a `control` message.
+
+**What the sender must know.** The ciphertext is made for the state of the world at scheduling time: the recipient's
+device list (1:1) or the sender-key epoch (group). If that changes before the release time the message cannot be
+delivered safely and FAILS instead of being sent in a wrong state (see Failure below). The phone keeps its own local copy
+of the plaintext, because the server returns no ciphertext.
+
+**Server API** (all authenticated; the JWT device is the sending device; responses never contain ciphertext).
+- `POST /api/scheduled` body `scheduleMessageSchema`: `{ kind: "direct", clientId, to, class, envelopes, expiresInSeconds?,
+  scheduledFor }` or `{ kind: "group", clientId, groupId, class, payload, expiresInSeconds?, scheduledFor }`.
+  `scheduledFor` is a UTC ISO time between 30 seconds and 30 days from now (`400 schedule_too_soon` / `schedule_too_far`).
+  At most 100 pending messages per user (`409 too_many_scheduled`). Idempotent on `(user, clientId)`: a retry of a pending
+  item answers `200` with the same item, a new one `201 ScheduledItem`. A `clientId` that was already sent, cancelled or
+  failed answers `409 already_handled`.
+- `GET /api/scheduled` answers `{ items: ScheduledItem[] }`: every pending item plus those finished in the last 7 days.
+  `ScheduledItem` = `{ clientId, kind, to?, groupId?, class, scheduledFor, status, failureReason?, sentAt? }`.
+- `PUT /api/scheduled/:clientId` (edit) takes the same body as `POST`, with a new ciphertext and/or time. The recipient or
+  group cannot change (cancel and schedule a new one). Only on the device that created it (`409 wrong_device`) and only
+  while pending (`409 not_pending`).
+- `DELETE /api/scheduled/:clientId` (cancel) answers the item. Idempotent for a cancelled item. `409 already_sent` for a
+  sent one, `404` for an unknown one.
+
+**Release.** A worker on the server polls MongoDB every 15 seconds for pending items with `scheduledFor <= now`. The
+items live in the database, so a restart loses nothing. Redis and BullMQ are NOT used. The worker claims one item at a time
+with an atomic update that sets a 2 minute lease (`lockedUntil`), so several server instances never send the same item
+twice. It then calls the NORMAL `sendDirect` / `sendGroup` with the stored ciphertext, as the stored sending device. So
+every rule of those paths still applies: exact device set, sender-key epoch, membership, blocks (a blocked sender sees a
+normal "sent", nothing reaches the recipient), retention and the disappearing timer (counted from the release time).
+The sending is idempotent on `(sender, clientId)`, so a crash between sending and marking the item sent only causes a
+harmless second attempt. The message time seen by the recipient is the release time (the payload has no timestamp).
+
+**Outcome.** After the attempt the item becomes `sent` or `failed` and the stored ciphertext is DELETED in both cases (also
+on cancel). The owner's devices get `schedule:update` `{ clientId, status, failureReason? }` (the sending device gets no
+`message:new` copy of its own message, so this event is how it learns that the message went out). Finished items are
+deleted after 7 days.
+
+**Failure** (`failureReason`, the user must re-encrypt and schedule again, there is no automatic retry):
+`device_set_changed` (a device of the recipient, or another device of the sender, was added or removed),
+`epoch_changed` (a group member was removed), `recipient_no_devices`, `recipient_not_found`, `group_not_found`,
+`forbidden` (no longer a group member), `sender_device_revoked` (the sending device logged out), `invalid`.
+A temporary server error (database down) is retried after 1, 2, 3 and 4 minutes, then the item fails with `internal`.
+
+**Group limit.** The group ciphertext uses a sender-key chain position (`chainIndex`) from scheduling time. Receivers keep
+skipped keys only up to a bound (section 19), so a message scheduled long ahead can be undecryptable for a receiver that
+has since moved past that bound. The receiver shows the usual "cannot decrypt" placeholder.
+
+**What the server learns.** That a user schedules messages, to whom (or which group), the class, the size and the release
+time, until the item is done (section 12). Never the content.

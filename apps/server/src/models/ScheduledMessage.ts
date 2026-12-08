@@ -29,7 +29,12 @@ const scheduledMessageSchema = new Schema(
     groupPayload: { type: Schema.Types.Mixed },
     /** group only: sender-key epoch the ciphertext was made under */
     senderKeyEpoch: { type: Number },
+    expiresInSeconds: { type: Number },
     scheduledFor: { type: Date, required: true },
+    /** release attempts that failed for a temporary reason */
+    attempts: { type: Number, default: 0 },
+    /** lease: a worker that claimed the item owns it until this time (crash safe, the send is idempotent) */
+    lockedUntil: { type: Date },
     status: { type: String, enum: SCHEDULE_STATUSES, default: 'pending' },
     /** BullMQ job id, so edit/cancel can remove or replace the job */
     jobId: { type: String },

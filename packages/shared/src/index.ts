@@ -6,4 +6,5 @@ export * from './text';
 export * from './auth';
 export * from './payload';
 export * from './groups';
+export * from './scheduled';
 export * from './moderation';

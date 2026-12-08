@@ -11,9 +11,12 @@ import type {
   GroupStore,
   DeviceRecord,
   DeviceStore,
+  NewScheduled,
   NewUser,
   RefreshRecord,
   RefreshStore,
+  ScheduledRecord,
+  ScheduledStore,
   UserRecord,
   UserStore,
 } from '../stores/types';
@@ -276,5 +279,110 @@ export class MemoryReportStore implements ReportStore {
     const id = String(this.reports.length + 1).padStart(24, '0');
     this.reports.push({ ...r, id });
     return { id };
+  }
+}
+
+export class MemoryScheduledStore implements ScheduledStore {
+  readonly items: ScheduledRecord[] = [];
+  /** test hook: the clock used for updatedAt */
+  now: () => Date = () => new Date();
+
+  async create(n: NewScheduled) {
+    const existing = this.items.find((i) => i.owner === n.owner && i.clientId === n.clientId);
+    if (existing) return { record: { ...existing }, created: false };
+    const t = this.now();
+    const rec: ScheduledRecord = {
+      ...n,
+      id: randomUUID().replace(/-/g, '').slice(0, 24),
+      status: 'pending',
+      attempts: 0,
+      createdAt: t,
+      updatedAt: t,
+    };
+    this.items.push(rec);
+    return { record: { ...rec }, created: true };
+  }
+  async find(owner: string, clientId: string) {
+    const r = this.items.find((i) => i.owner === owner && i.clientId === clientId);
+    return r ? { ...r } : null;
+  }
+  async listRecent(owner: string, since: Date) {
+    return this.items
+      .filter((i) => i.owner === owner && (i.status === 'pending' || i.updatedAt >= since))
+      .sort((a, b) => a.scheduledFor.getTime() - b.scheduledFor.getTime())
+      .map((i) => ({ ...i }));
+  }
+  async countPending(owner: string) {
+    return this.items.filter((i) => i.owner === owner && i.status === 'pending').length;
+  }
+  async replace(
+    owner: string,
+    clientId: string,
+    fields: Parameters<ScheduledStore['replace']>[2],
+    now: Date,
+  ) {
+    const r = this.items.find((i) => i.owner === owner && i.clientId === clientId);
+    if (!r || r.status !== 'pending' || (r.lockedUntil && r.lockedUntil > now)) return null;
+    r.class = fields.class;
+    r.scheduledFor = fields.scheduledFor;
+    if (fields.envelopes) r.envelopes = fields.envelopes;
+    if (fields.groupPayload) r.groupPayload = fields.groupPayload;
+    if (fields.expiresInSeconds) r.expiresInSeconds = fields.expiresInSeconds;
+    else delete r.expiresInSeconds;
+    r.attempts = 0;
+    delete r.lockedUntil;
+    delete r.failureReason;
+    r.updatedAt = this.now();
+    return { ...r };
+  }
+  async cancel(owner: string, clientId: string) {
+    const r = this.items.find((i) => i.owner === owner && i.clientId === clientId);
+    if (!r) return null;
+    if (r.status === 'pending') {
+      r.status = 'cancelled';
+      delete r.envelopes;
+      delete r.groupPayload;
+      delete r.lockedUntil;
+      r.updatedAt = this.now();
+    }
+    return { ...r };
+  }
+  async claimDue(now: Date, leaseMs: number) {
+    const due = this.items
+      .filter((i) => i.status === 'pending' && i.scheduledFor <= now && (!i.lockedUntil || i.lockedUntil <= now))
+      .sort((a, b) => a.scheduledFor.getTime() - b.scheduledFor.getTime())[0];
+    if (!due) return null;
+    due.lockedUntil = new Date(now.getTime() + leaseMs);
+    return { ...due };
+  }
+  private finish(id: string, status: 'sent' | 'failed', extra: Partial<ScheduledRecord>) {
+    const r = this.items.find((i) => i.id === id);
+    if (!r) return;
+    r.status = status;
+    Object.assign(r, extra);
+    delete r.envelopes;
+    delete r.groupPayload;
+    delete r.lockedUntil;
+    r.updatedAt = this.now();
+  }
+  async markSent(id: string, now: Date) {
+    this.finish(id, 'sent', { sentAt: now });
+  }
+  async markFailed(id: string, reason: string, _now: Date) {
+    this.finish(id, 'failed', { failureReason: reason });
+  }
+  async retryLater(id: string, attempts: number, at: Date) {
+    const r = this.items.find((i) => i.id === id);
+    if (r) {
+      r.attempts = attempts;
+      r.lockedUntil = at;
+    }
+  }
+  async purgeFinished(before: Date) {
+    const keep = this.items.filter((i) => i.status === 'pending' || i.updatedAt >= before);
+    const removed = this.items.length - keep.length;
+    this.items.length = 0;
+    this.items.push(...keep);
+    return removed;
   }
 }

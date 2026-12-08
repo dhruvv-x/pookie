@@ -1,4 +1,4 @@
-import type { DeliveryStatus, MessageClass, MessageKind } from './constants';
+import type { DeliveryStatus, MessageClass, MessageKind, ScheduleStatus } from './constants';
 import type { Envelope, GroupPayload } from './schemas';
 
 /** What the server returns for one inbox entry. Same shape in sync + live push. */
@@ -45,5 +45,7 @@ export interface ServerToClientEvents {
     epoch: number;
     change: 'created' | 'member_added' | 'member_removed' | 'role_changed' | 'owner_transferred';
   }) => void;
+  /** a scheduled message of yours was sent, failed or cancelled (PROTOCOL.md section 24) */
+  'schedule:update': (p: { clientId: string; status: ScheduleStatus; failureReason?: string }) => void;
   'session:revoked': (p: { reason: 'logout' | 'logout_all' | 'token_reuse' }) => void;
 }

@@ -1,9 +1,18 @@
 import { Group } from '../models/Group';
 import { GroupMember } from '../models/GroupMember';
-import type { BlockStore, GroupMemberRecord, GroupRecord, GroupStore, ReportStore } from './types';
+import type {
+  BlockStore,
+  GroupMemberRecord,
+  GroupRecord,
+  GroupStore,
+  NewScheduled,
+  ReportStore,
+  ScheduledRecord,
+  ScheduledStore,
+} from './types';
 import { notFound } from '../utils/errors';
 import { Types } from 'mongoose';
-import { Block, Device, Message, RefreshToken, Report, User, nextInboxSeq } from '../models';
+import { Block, Device, Message, RefreshToken, Report, ScheduledMessage, User, nextInboxSeq } from '../models';
 import { AppError } from '../utils/errors';
 import type { WireMessage } from '@pookie/shared';
 import type {
@@ -579,6 +588,159 @@ export function createMongoReportStore(): ReportStore {
         evidence: r.evidence,
       });
       return { id: doc.id as string };
+    },
+  };
+}
+
+// ---- scheduled messages (Phase 11b) ----
+interface ScheduledLean {
+  _id: Types.ObjectId;
+  owner: Types.ObjectId;
+  senderDevice: string;
+  clientId: string;
+  kind: 'direct' | 'group';
+  to?: Types.ObjectId;
+  group?: Types.ObjectId;
+  class: 'text' | 'media' | 'control';
+  envelopes?: ScheduledRecord['envelopes'];
+  groupPayload?: ScheduledRecord['groupPayload'];
+  expiresInSeconds?: number;
+  scheduledFor: Date;
+  status: ScheduledRecord['status'];
+  failureReason?: string;
+  sentAt?: Date;
+  attempts?: number;
+  lockedUntil?: Date;
+  createdAt: Date;
+  updatedAt: Date;
+}
+
+function toScheduled(d: ScheduledLean): ScheduledRecord {
+  return {
+    id: d._id.toHexString(),
+    owner: d.owner.toHexString(),
+    senderDevice: d.senderDevice,
+    clientId: d.clientId,
+    kind: d.kind,
+    ...(d.to ? { to: d.to.toHexString() } : {}),
+    ...(d.group ? { group: d.group.toHexString() } : {}),
+    class: d.class === 'media' ? 'media' : 'text',
+    ...(d.envelopes ? { envelopes: d.envelopes } : {}),
+    ...(d.groupPayload ? { groupPayload: d.groupPayload } : {}),
+    ...(d.expiresInSeconds ? { expiresInSeconds: d.expiresInSeconds } : {}),
+    scheduledFor: d.scheduledFor,
+    status: d.status,
+    ...(d.failureReason ? { failureReason: d.failureReason } : {}),
+    ...(d.sentAt ? { sentAt: d.sentAt } : {}),
+    attempts: d.attempts ?? 0,
+    ...(d.lockedUntil ? { lockedUntil: d.lockedUntil } : {}),
+    createdAt: d.createdAt,
+    updatedAt: d.updatedAt,
+  };
+}
+
+/** Removing these fields is what makes a finished item harmless: the ciphertext must not outlive its purpose. */
+const DROP_CIPHERTEXT = { envelopes: 1, groupPayload: 1, lockedUntil: 1 } as const;
+
+export function createMongoScheduledStore(): ScheduledStore {
+  const one = async (filter: Record<string, unknown>): Promise<ScheduledRecord | null> => {
+    const doc = await ScheduledMessage.findOne(filter).lean<ScheduledLean>();
+    return doc ? toScheduled(doc) : null;
+  };
+  return {
+    async create(n: NewScheduled) {
+      try {
+        const doc = await ScheduledMessage.create({
+          owner: oid(n.owner),
+          senderDevice: n.senderDevice,
+          clientId: n.clientId,
+          kind: n.kind,
+          ...(n.to ? { to: oid(n.to) } : {}),
+          ...(n.group ? { group: oid(n.group) } : {}),
+          class: n.class,
+          ...(n.envelopes ? { envelopes: n.envelopes } : {}),
+          ...(n.groupPayload ? { groupPayload: n.groupPayload } : {}),
+          ...(n.expiresInSeconds ? { expiresInSeconds: n.expiresInSeconds } : {}),
+          scheduledFor: n.scheduledFor,
+        });
+        return { record: toScheduled(doc.toObject() as unknown as ScheduledLean), created: true };
+      } catch (err) {
+        if (!isDuplicateKey(err)) throw err;
+        const existing = await one({ owner: oid(n.owner), clientId: n.clientId });
+        if (!existing) throw err;
+        return { record: existing, created: false };
+      }
+    },
+    find: (owner, clientId) => one({ owner: oid(owner), clientId }),
+    async listRecent(owner, since) {
+      const docs = await ScheduledMessage.find({
+        owner: oid(owner),
+        $or: [{ status: 'pending' }, { updatedAt: { $gte: since } }],
+      })
+        .sort({ scheduledFor: 1 })
+        .limit(300)
+        .lean<ScheduledLean[]>();
+      return docs.map(toScheduled);
+    },
+    countPending: (owner) => ScheduledMessage.countDocuments({ owner: oid(owner), status: 'pending' }),
+    async replace(owner, clientId, fields, now) {
+      const set: Record<string, unknown> = { class: fields.class, scheduledFor: fields.scheduledFor, attempts: 0 };
+      if (fields.envelopes) set.envelopes = fields.envelopes;
+      if (fields.groupPayload) set.groupPayload = fields.groupPayload;
+      const update: Record<string, unknown> = { $set: set, $unset: { lockedUntil: 1, failureReason: 1 } };
+      if (fields.expiresInSeconds) set.expiresInSeconds = fields.expiresInSeconds;
+      else (update.$unset as Record<string, unknown>).expiresInSeconds = 1;
+      const doc = await ScheduledMessage.findOneAndUpdate(
+        {
+          owner: oid(owner),
+          clientId,
+          status: 'pending',
+          $or: [{ lockedUntil: { $exists: false } }, { lockedUntil: null }, { lockedUntil: { $lte: now } }],
+        },
+        update,
+        { new: true },
+      ).lean<ScheduledLean>();
+      return doc ? toScheduled(doc) : null;
+    },
+    async cancel(owner, clientId) {
+      const doc = await ScheduledMessage.findOneAndUpdate(
+        { owner: oid(owner), clientId, status: 'pending' },
+        { $set: { status: 'cancelled' }, $unset: DROP_CIPHERTEXT },
+        { new: true },
+      ).lean<ScheduledLean>();
+      if (doc) return toScheduled(doc);
+      return one({ owner: oid(owner), clientId });
+    },
+    async claimDue(now, leaseMs) {
+      const doc = await ScheduledMessage.findOneAndUpdate(
+        {
+          status: 'pending',
+          scheduledFor: { $lte: now },
+          $or: [{ lockedUntil: { $exists: false } }, { lockedUntil: null }, { lockedUntil: { $lte: now } }],
+        },
+        { $set: { lockedUntil: new Date(now.getTime() + leaseMs) } },
+        { new: true, sort: { scheduledFor: 1 } },
+      ).lean<ScheduledLean>();
+      return doc ? toScheduled(doc) : null;
+    },
+    async markSent(id, now) {
+      await ScheduledMessage.updateOne({ _id: oid(id) }, { $set: { status: 'sent', sentAt: now }, $unset: DROP_CIPHERTEXT });
+    },
+    async markFailed(id, reason, _now) {
+      await ScheduledMessage.updateOne(
+        { _id: oid(id) },
+        { $set: { status: 'failed', failureReason: reason }, $unset: DROP_CIPHERTEXT },
+      );
+    },
+    async retryLater(id, attempts, at) {
+      await ScheduledMessage.updateOne({ _id: oid(id) }, { $set: { attempts, lockedUntil: at } });
+    },
+    async purgeFinished(before) {
+      const res = await ScheduledMessage.deleteMany({
+        status: { $in: ['sent', 'cancelled', 'failed'] },
+        updatedAt: { $lt: before },
+      });
+      return res.deletedCount ?? 0;
     },
   };
 }

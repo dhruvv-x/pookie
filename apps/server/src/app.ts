@@ -5,8 +5,10 @@ import {
   createMongoGroupStore,
   createMongoMessageStore,
   createMongoReportStore,
+  createMongoScheduledStore,
 } from './stores/mongo';
-import type { GroupStore, MessageStore } from './stores/types';
+import type { GroupStore, MessageStore, ScheduledStore } from './stores/types';
+import { createScheduledRouter } from './routes/scheduled';
 import { createPrivacyRouter } from './routes/privacy';
 import cors from 'cors';
 import express from 'express';
@@ -27,7 +29,7 @@ import type { AuthDeps } from './services/auth';
 import { createDiskBlobStore } from './services/blobStore';
 import { buildDeps } from './services/container';
 
-export function createApp(deps: AuthDeps = buildDeps(), extra?: { groups?: GroupStore; messages?: MessageStore }): Express {
+export function createApp(deps: AuthDeps = buildDeps(), extra?: { groups?: GroupStore; messages?: MessageStore; scheduled?: ScheduledStore }): Express {
   const env = getEnv();
   const app = express();
 
@@ -85,6 +87,11 @@ export function createApp(deps: AuthDeps = buildDeps(), extra?: { groups?: Group
   );
   app.use('/api/users', createPrivacyRouter(deps));
   app.use('/api/groups', createGroupsRouter(deps, { groups: extra?.groups ?? createMongoGroupStore(), users: deps.users, devices: deps.devices ?? createMongoDeviceStore(), messages: extra?.messages ?? createMongoMessageStore() }));
+
+  app.use(
+    '/api/scheduled',
+    createScheduledRouter(deps, { scheduled: extra?.scheduled ?? createMongoScheduledStore(), devices: deps.devices }),
+  );
 
   app.use(notFoundHandler);
   app.use(errorHandler);
