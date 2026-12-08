@@ -256,6 +256,11 @@ edits, deletes, replies/quotes, forwards, stars, file names, mime types, caption
 5. **Metadata is visible** (section 12). Sealed sender and padding are out of scope.
 6. Local DB is encrypted at rest (SQLCipher) but unlocked while the app runs. The optional app lock (section 22) only gates the screen; it does not re-encrypt the database.
 
+- **Pure-JS primitives on the phone.** The phone's native libsodium module has no raw X25519, HMAC-SHA256 or SHA-512, so the
+  app supplies exact pure-JS versions (`apps/mobile/src/auth/cryptoCompat.ts`, tested against libsodium and the RFC 7748
+  vectors). The wire format does not change. The BigInt X25519 is not constant time, so a program that can time code ON the
+  phone could in theory learn an ephemeral or prekey secret. The native function is used whenever it exists.
+
 ## 14. Authentication and sessions (Phase 2a)
 
 Identity is **email + password** or **Google Sign-In**. There is no phone number and no Firebase.
