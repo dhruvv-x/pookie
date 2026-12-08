@@ -805,3 +805,33 @@ has since moved past that bound. The receiver shows the usual "cannot decrypt" p
 
 **What the server learns.** That a user schedules messages, to whom (or which group), the class, the size and the release
 time, until the item is done (section 12). Never the content.
+
+### 24.1 Phone side (Phase 11b, part a)
+
+The server returns no ciphertext and no plaintext, so the phone keeps its own copy of what it scheduled.
+
+- **Local table `scheduled_messages`** (SQLCipher, never sent anywhere): `clientId`, `conversationId`, `kind` (`direct` | `group`),
+  `payloadJson` (the plaintext payload), `scheduledFor`, `status` (`pending` | `failed`), `failureReason?`, `createdAt`.
+  A scheduled message is NOT a row of `messages` and does not show in the chat or the chat-list preview before it is sent.
+- **Scheduling.** Needs a connection. The phone checks the block list (section 21), stamps the chat's disappearing timer into
+  the payload (section 18.4) and checks the time window with the same limits as the server (30 seconds to 30 days) before it
+  does anything. Then it writes the local row, builds the ciphertext exactly like a normal send (1:1: one envelope per device
+  of the recipient and per other device of the sender, section 3; group: the sender-key chain, section 19) and calls
+  `POST /api/scheduled`. If the call fails the local row is deleted again and the error is shown.
+- **Group chain position.** The chain position used for a scheduled group message is spent when it is encrypted: the advanced
+  chain is saved BEFORE the request, also when the request then fails. A position is never used twice.
+- **Reschedule.** Same `clientId`, new time and/or payload, new ciphertext, `PUT /api/scheduled/:clientId`. Only on the device
+  that created the item (`wrong_device` otherwise).
+- **Cancel.** `DELETE /api/scheduled/:clientId`, then the local row is deleted. `already_sent` is treated as sent, `404` as
+  gone.
+- **Outcome.** The phone learns the result from the `schedule:update` event and from `GET /api/scheduled`, which it calls
+  after every (re)connect once the inbox sync is done, so an event missed while the app was closed is still applied.
+  `sent`: the local row becomes an ordinary sent message of the chat with the same `clientId` (time = `sentAt` when known,
+  else the time the phone found out; its disappearing timer counts from there) and the scheduled row is deleted.
+  `failed`: the row stays with its `failureReason` until the user reschedules it or deletes it. `cancelled`: the row is deleted.
+  An item the server lists but that has no local row is ignored: it may belong to another device of the same account.
+- **Media is not scheduled yet.** The encrypted blob of a scheduled media message expires `min(retention, timer)` after the
+  UPLOAD, not after the release (section 8), so it could be gone before the release. The app therefore offers scheduling for
+  TEXT only until a blob-lifetime rule for scheduled media is specified here.
+- **Time choices.** The app offers fixed local-time choices (in 1 hour, today 9 PM, tomorrow 9 AM / 6 PM, in 1 week, only those
+  inside the allowed window), so no native date picker is needed. This is UI only; the wire format is unchanged.

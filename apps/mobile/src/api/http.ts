@@ -1,7 +1,7 @@
 import { ApiError } from './errors';
 
 export interface HttpRequest {
-  method: 'GET' | 'POST' | 'PATCH' | 'DELETE';
+  method: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE';
   path: string;
   body?: unknown;
   /** Bearer access token, when the call is authenticated. */

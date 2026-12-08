@@ -65,6 +65,7 @@ export default function AppLayout() {
         <Stack.Screen name="starred" options={{ title: 'Starred messages' }} />
         <Stack.Screen name="verify/[id]" options={{ title: 'Verify safety number' }} />
         <Stack.Screen name="blocked" options={{ title: 'Blocked contacts' }} />
+        <Stack.Screen name="scheduled" options={{ title: 'Scheduled messages' }} />
       </Stack>
       {hidden ? (
         <LockScreen interactive={lock.loaded && lock.locked} busy={lock.authenticating} onUnlock={() => void appLock.unlock()} />

@@ -105,6 +105,23 @@ export interface GroupRecvChainRow {
   skippedJson: string;
 }
 
+/**
+ * A message the user scheduled (docs/PROTOCOL.md section 24.1). Holds the PLAINTEXT payload, because the server keeps only
+ * ciphertext and returns none. Not part of `messages` until it is sent.
+ */
+export interface ScheduledRow {
+  clientId: string;
+  /** local conversation id: `<a>:<b>` for 1:1, `g:<groupId>` for a group */
+  conversationId: string;
+  kind: 'direct' | 'group';
+  payloadJson: string;
+  /** UTC ISO time of the release */
+  scheduledFor: string;
+  status: 'pending' | 'failed';
+  failureReason: string | null;
+  createdAt: string;
+}
+
 export interface ParkedGroupMessageRow {
   clientId: string;
   messageId: string;
@@ -327,6 +344,20 @@ export class LocalDatabase {
         verifiedNumber TEXT,
         verifiedAt TEXT
       );
+    `);
+
+    await db.execAsync(`
+      CREATE TABLE IF NOT EXISTS scheduled_messages (
+        clientId TEXT PRIMARY KEY NOT NULL,
+        conversationId TEXT NOT NULL,
+        kind TEXT NOT NULL,
+        payloadJson TEXT NOT NULL,
+        scheduledFor TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'pending',
+        failureReason TEXT,
+        createdAt TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_scheduled_conv ON scheduled_messages(conversationId, scheduledFor);
     `);
     this.ftsReady = await this.setupSearchIndex(db);
     this.db = db;
@@ -1053,7 +1084,57 @@ export class LocalDatabase {
     await db.runAsync('DELETE FROM group_send_chains WHERE groupId = ?', [groupId]);
     await db.runAsync('DELETE FROM group_recv_chains WHERE groupId = ?', [groupId]);
     await db.runAsync('DELETE FROM parked_group_messages WHERE groupId = ?', [groupId]);
+    await db.runAsync('DELETE FROM scheduled_messages WHERE conversationId = ?', ['g:' + groupId]);
     await db.runAsync('DELETE FROM conversations WHERE id = ?', ['g:' + groupId]);
+  }
+
+  // ---------------------------------------------------------------- scheduled messages (section 24.1)
+
+  async insertScheduled(row: Omit<ScheduledRow, 'status' | 'failureReason'>): Promise<void> {
+    const db = await this.open();
+    await db.runAsync(
+      `INSERT OR REPLACE INTO scheduled_messages (clientId, conversationId, kind, payloadJson, scheduledFor, status, failureReason, createdAt)
+       VALUES (?, ?, ?, ?, ?, 'pending', NULL, ?)`,
+      [row.clientId, row.conversationId, row.kind, row.payloadJson, row.scheduledFor, row.createdAt],
+    );
+  }
+
+  async getScheduled(clientId: string): Promise<ScheduledRow | null> {
+    const db = await this.open();
+    return db.getFirstAsync<ScheduledRow>('SELECT * FROM scheduled_messages WHERE clientId = ?', [clientId]);
+  }
+
+  /** All scheduled messages, soonest first; one chat only when `conversationId` is given. */
+  async listScheduled(conversationId?: string): Promise<ScheduledRow[]> {
+    const db = await this.open();
+    if (conversationId) {
+      return db.getAllAsync<ScheduledRow>(
+        'SELECT * FROM scheduled_messages WHERE conversationId = ? ORDER BY scheduledFor ASC, createdAt ASC',
+        [conversationId],
+      );
+    }
+    return db.getAllAsync<ScheduledRow>('SELECT * FROM scheduled_messages ORDER BY scheduledFor ASC, createdAt ASC');
+  }
+
+  /** New time and/or payload for a pending row (reschedule). A failed row becomes pending again. */
+  async updateScheduled(clientId: string, patch: { payloadJson?: string; scheduledFor?: string }): Promise<void> {
+    const db = await this.open();
+    const row = await this.getScheduled(clientId);
+    if (!row) return;
+    await db.runAsync(
+      `UPDATE scheduled_messages SET payloadJson = ?, scheduledFor = ?, status = 'pending', failureReason = NULL WHERE clientId = ?`,
+      [patch.payloadJson ?? row.payloadJson, patch.scheduledFor ?? row.scheduledFor, clientId],
+    );
+  }
+
+  async markScheduledFailed(clientId: string, reason: string): Promise<void> {
+    const db = await this.open();
+    await db.runAsync(`UPDATE scheduled_messages SET status = 'failed', failureReason = ? WHERE clientId = ?`, [reason, clientId]);
+  }
+
+  async deleteScheduled(clientId: string): Promise<void> {
+    const db = await this.open();
+    await db.runAsync('DELETE FROM scheduled_messages WHERE clientId = ?', [clientId]);
   }
 
   async clearAll(): Promise<void> {

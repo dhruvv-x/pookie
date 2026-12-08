@@ -423,3 +423,88 @@ describe('LocalDatabase Phase 10b blocked ids', () => {
     expect(await db.getBlockedIds()).toEqual([]);
   });
 });
+
+
+describe('LocalDatabase Phase 11b scheduled messages', () => {
+  const GROUP_CONV = 'g:' + 'd'.repeat(24);
+  const sched = (clientId: string, over: Partial<{ conversationId: string; kind: 'direct' | 'group'; scheduledFor: string }> = {}) => ({
+    clientId,
+    conversationId: over.conversationId ?? CONV,
+    kind: over.kind ?? ('direct' as const),
+    payloadJson: JSON.stringify({ v: 1, type: 'text', text: 'later ' + clientId }),
+    scheduledFor: over.scheduledFor ?? '2026-12-10T10:00:00.000Z',
+    createdAt: '2026-12-08T10:00:00.000Z',
+  });
+
+  it('stores a pending row with its plaintext and reads it back', async () => {
+    await db.insertScheduled(sched('s-1'));
+    const row = await db.getScheduled('s-1');
+    expect(row).toMatchObject({ clientId: 's-1', conversationId: CONV, kind: 'direct', status: 'pending', failureReason: null });
+    expect(JSON.parse(row!.payloadJson).text).toBe('later s-1');
+    expect(await db.getScheduled('missing')).toBeNull();
+  });
+
+  it('lists soonest first, for all chats or one chat', async () => {
+    await db.insertScheduled(sched('late', { scheduledFor: '2026-12-20T10:00:00.000Z' }));
+    await db.insertScheduled(sched('soon', { scheduledFor: '2026-12-09T10:00:00.000Z' }));
+    await db.insertScheduled(sched('grp', { conversationId: GROUP_CONV, kind: 'group', scheduledFor: '2026-12-10T10:00:00.000Z' }));
+    expect((await db.listScheduled()).map((r) => r.clientId)).toEqual(['soon', 'grp', 'late']);
+    expect((await db.listScheduled(CONV)).map((r) => r.clientId)).toEqual(['soon', 'late']);
+    expect((await db.listScheduled(GROUP_CONV)).map((r) => r.clientId)).toEqual(['grp']);
+  });
+
+  it('marks a row failed, and a reschedule makes it pending again with the new time', async () => {
+    await db.insertScheduled(sched('s-2'));
+    await db.markScheduledFailed('s-2', 'epoch_changed');
+    expect(await db.getScheduled('s-2')).toMatchObject({ status: 'failed', failureReason: 'epoch_changed' });
+    await db.updateScheduled('s-2', { scheduledFor: '2026-12-11T09:00:00.000Z' });
+    expect(await db.getScheduled('s-2')).toMatchObject({
+      status: 'pending',
+      failureReason: null,
+      scheduledFor: '2026-12-11T09:00:00.000Z',
+    });
+  });
+
+  it('updating an unknown row does nothing, and a payload-only update keeps the time', async () => {
+    await db.updateScheduled('nope', { scheduledFor: '2026-12-11T09:00:00.000Z' });
+    expect(await db.getScheduled('nope')).toBeNull();
+    await db.insertScheduled(sched('s-3'));
+    await db.updateScheduled('s-3', { payloadJson: JSON.stringify({ v: 1, type: 'text', text: 'changed' }) });
+    const row = await db.getScheduled('s-3');
+    expect(JSON.parse(row!.payloadJson).text).toBe('changed');
+    expect(row!.scheduledFor).toBe('2026-12-10T10:00:00.000Z');
+  });
+
+  it('deletes a row', async () => {
+    await db.insertScheduled(sched('s-4'));
+    await db.deleteScheduled('s-4');
+    expect(await db.getScheduled('s-4')).toBeNull();
+  });
+
+  it('a sent scheduled message is inserted once even when the outcome arrives twice', async () => {
+    const base = {
+      clientId: 's-5',
+      conversationId: CONV,
+      senderId: ME,
+      senderDeviceId: 'dev',
+      text: 'later',
+      kind: 'text',
+      payloadJson: JSON.stringify({ v: 1, type: 'text', text: 'later' }),
+      status: 'sent' as const,
+      createdAt: '2026-12-10T10:00:00.000Z',
+      isMine: 1,
+    };
+    await db.insertOptimisticMessage(base);
+    await db.insertOptimisticMessage(base);
+    const rows = (await db.listMessages(CONV)).filter((m) => m.clientId === 's-5');
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({ status: 'sent', isMine: 1, messageId: null });
+  });
+
+  it('leaving a group removes its scheduled rows only', async () => {
+    await db.insertScheduled(sched('keep'));
+    await db.insertScheduled(sched('gone', { conversationId: GROUP_CONV, kind: 'group' }));
+    await db.removeGroupLocally('d'.repeat(24));
+    expect((await db.listScheduled()).map((r) => r.clientId)).toEqual(['keep']);
+  });
+});

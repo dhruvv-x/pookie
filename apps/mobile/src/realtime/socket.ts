@@ -1,4 +1,4 @@
-import { groupConversationId, type GroupPayload, type GroupSignal, type GroupSummary } from '@pookie/shared';
+import { groupConversationId, type GroupPayload, type GroupSignal, type GroupSummary, type ScheduledItem } from '@pookie/shared';
 import { canAcceptGroupInfo, canAcceptSkd, decideGroupControl } from '../chat/groupRules';
 import { decryptAnyDirectEnvelope, decryptGroupPayloadWithSodium, encryptGroupPayloadWithSodium, encryptGroupSignalEnvelopes, generateSenderSendChain, signSkdPayload, verifySkdPayload, type GroupSodium, type ReceiveChain, type SendChain } from '../crypto/groupCrypto';
 import { base64ToBytes, bytesToBase64 } from '../lib/base64';
@@ -23,6 +23,7 @@ import {
   type WireMessage,
 } from '@pookie/shared';
 import type { ApiClient } from '../api/client';
+import { ApiError } from '../api/errors';
 import { uuidV4FromBytes, type DeviceIdentity } from '../auth/deviceCrypto';
 import type { DeviceIdentityStore } from '../auth/deviceIdentityStore';
 import {
@@ -41,7 +42,14 @@ import {
   type ControlTarget,
 } from '../chat/controlRules';
 import { isValidVote, normalizeChoices, pollInfoOf } from '../chat/poll';
-import type { ConversationRow, LocalDatabase, MessageRow } from '../db/database';
+import {
+  checkScheduleWindow,
+  decideScheduleOutcome,
+  scheduleWindowMessage,
+  sentTimeFor,
+  type ServerScheduleStatus,
+} from '../chat/scheduleRules';
+import type { ConversationRow, LocalDatabase, MessageRow, ScheduledRow } from '../db/database';
 import { config } from '../lib/config';
 import {
   deleteCachedMedia,
@@ -228,7 +236,9 @@ export class ChatService {
     });
 
     sock.on('connect', () => {
-      void this.syncNow().then(() => this.flushOutbox());
+      void this.syncNow()
+        .then(() => this.flushOutbox())
+        .then(() => this.reconcileScheduled());
     });
 
     sock.on('connect_error', async (err) => {
@@ -275,6 +285,10 @@ export class ChatService {
         lastSeen: lastSeen ?? prev?.lastSeen ?? null,
       });
       this.notify();
+    });
+
+    sock.on('schedule:update', ({ clientId, status, failureReason }) => {
+      void this.applyScheduleOutcome(clientId, { status, ...(failureReason ? { failureReason } : {}) }).catch(() => undefined);
     });
 
     sock.on('session:revoked', () => {
@@ -1630,6 +1644,300 @@ appActive: AppState.currentState === 'active',
     await this.sendGroupPayload(params.conversationId.slice(2), payload);
   }
 
+  // ---------------------------------------------------------------- Phase 11b: scheduled messages (PROTOCOL.md section 24.1)
+
+  /** Scheduled messages of this phone, soonest first (one chat when `conversationId` is given). */
+  async listScheduled(conversationId?: string): Promise<ScheduledRow[]> {
+    return this.db.listScheduled(conversationId);
+  }
+
+  /** Same list with the chat's name, for the "Scheduled messages" screen. */
+  async listScheduledWithNames(): Promise<Array<ScheduledRow & { chatName: string }>> {
+    const rows = await this.db.listScheduled();
+    const out: Array<ScheduledRow & { chatName: string }> = [];
+    for (const r of rows) {
+      const conv = await this.db.getConversation(r.conversationId);
+      out.push({ ...r, chatName: conv?.peerName || 'Chat' });
+    }
+    return out;
+  }
+
+  /** The chat's disappearing timer is stamped into the payload, like for a normal send. */
+  private async stampTimer(conversationId: string, payload: ContentPayload): Promise<ContentPayload> {
+    if (payload.ttl !== undefined) return payload;
+    const conv = await this.db.getConversation(conversationId);
+    return conv && conv.disappearSeconds > 0 ? { ...payload, ttl: conv.disappearSeconds } : payload;
+  }
+
+  /**
+   * Encrypts like a normal send and hands the ciphertext to the server for release at `scheduledFor`.
+   * The group chain position is spent BEFORE the request (section 24.1), also when the request fails.
+   */
+  private async submitSchedule(
+    method: 'POST' | 'PUT',
+    params: {
+      clientId: string;
+      conversationId: string;
+      peerUserId: string;
+      peerEmail?: string;
+      payload: ContentPayload;
+      scheduledFor: string;
+    },
+  ): Promise<ScheduledItem> {
+    const wireClass = wireClassFor(params.payload);
+    if (wireClass === 'control') throw new Error('Only content can be scheduled');
+    const myIdentity = await this.identity.getOrCreate();
+    const common = {
+      clientId: params.clientId,
+      class: wireClass,
+      scheduledFor: params.scheduledFor,
+      ...(params.payload.ttl ? { expiresInSeconds: params.payload.ttl } : {}),
+    };
+    let body: unknown;
+    if (isGroupConversationId(params.conversationId)) {
+      const groupId = params.conversationId.slice(2);
+      let grp = await this.db.getGroup(groupId);
+      if (!grp) {
+        await this.syncGroup(groupId);
+        grp = await this.db.getGroup(groupId);
+      }
+      if (!grp) throw new Error('Group not found');
+      const sodium = await this.getGroupSodium();
+      const chain = await this.ensureSendChain(groupId, grp.senderKeyEpoch);
+      const { nextChain, wirePayload } = encryptGroupPayloadWithSodium(sodium, {
+        identity: myIdentity,
+        groupId,
+        clientId: params.clientId,
+        chain,
+        payload: params.payload,
+      });
+      await this.db.saveGroupSendChain({
+        groupId,
+        epoch: nextChain.epoch,
+        chainIndex: nextChain.index,
+        chainKeyB64: bytesToBase64(nextChain.chainKey),
+      });
+      body = { kind: 'group', groupId, payload: wirePayload, ...common };
+    } else {
+      const envelopes = await this.buildDirectEnvelopes({
+        clientId: params.clientId,
+        peerUserId: params.peerUserId,
+        peerEmail: params.peerEmail,
+        payload: params.payload,
+        myIdentity,
+      });
+      body = { kind: 'direct', to: params.peerUserId, envelopes, ...common };
+    }
+    const path = method === 'POST' ? '/api/scheduled' : '/api/scheduled/' + encodeURIComponent(params.clientId);
+    return this.api.request<ScheduledItem>(method, path, body);
+  }
+
+  /** Schedules a text/media/contact/location/poll message. Needs a connection. Returns the clientId. */
+  async scheduleContent(params: {
+    conversationId: string;
+    peerUserId: string;
+    peerEmail?: string;
+    peerName: string;
+    payload: ContentPayload;
+    scheduledFor: Date;
+  }): Promise<string> {
+    const stored = await this.session.get();
+    if (!stored) throw new Error('Not signed in');
+    const windowError = checkScheduleWindow(new Date(), params.scheduledFor);
+    if (windowError) throw new Error(scheduleWindowMessage(windowError));
+    const check = payloadSchema.safeParse(params.payload);
+    if (!check.success || isControlPayload(check.data)) throw new Error('This message is not valid');
+    const conv = await this.db.getConversation(params.conversationId);
+    if (!conv) throw new Error('Chat not found');
+    const isGroup = isGroupConversationId(params.conversationId);
+    if (!isGroup && (await this.isBlocked(params.peerUserId))) throw new Error('peer_blocked');
+
+    const payload = await this.stampTimer(params.conversationId, params.payload);
+    const sodium = await getSodium();
+    const clientId = uuidV4FromBytes(sodium.randombytes_buf(16));
+    const scheduledFor = params.scheduledFor.toISOString();
+    await this.db.insertScheduled({
+      clientId,
+      conversationId: params.conversationId,
+      kind: isGroup ? 'group' : 'direct',
+      payloadJson: JSON.stringify(payload),
+      scheduledFor,
+      createdAt: new Date().toISOString(),
+    });
+    try {
+      await this.submitSchedule('POST', {
+        clientId,
+        conversationId: params.conversationId,
+        peerUserId: params.peerUserId,
+        peerEmail: params.peerEmail,
+        payload,
+        scheduledFor,
+      });
+    } catch (err) {
+      await this.db.deleteScheduled(clientId);
+      throw err;
+    }
+    this.notify();
+    return clientId;
+  }
+
+  /**
+   * New time and/or content for a scheduled message. A pending one is replaced on the server (same clientId). A failed one
+   * cannot be edited there, so it is scheduled again as a NEW message and the failed row is removed. Returns the clientId
+   * that now holds the message.
+   */
+  async rescheduleMessage(clientId: string, change: { scheduledFor?: Date; payload?: ContentPayload }): Promise<string> {
+    const row = await this.db.getScheduled(clientId);
+    if (!row) throw new Error('Scheduled message not found');
+    const conv = await this.db.getConversation(row.conversationId);
+    if (!conv) throw new Error('Chat not found');
+    const when = change.scheduledFor ?? new Date(row.scheduledFor);
+    const windowError = checkScheduleWindow(new Date(), when);
+    if (windowError) throw new Error(scheduleWindowMessage(windowError));
+
+    let payload: ContentPayload;
+    if (change.payload) {
+      payload = await this.stampTimer(row.conversationId, change.payload);
+    } else {
+      const parsed = payloadSchema.safeParse(JSON.parse(row.payloadJson));
+      if (!parsed.success || isControlPayload(parsed.data)) throw new Error('Scheduled message is damaged');
+      payload = parsed.data;
+    }
+
+    if (row.status === 'failed') {
+      const newId = await this.scheduleContent({
+        conversationId: row.conversationId,
+        peerUserId: conv.peerUserId,
+        peerEmail: conv.peerEmail || undefined,
+        peerName: conv.peerName,
+        payload,
+        scheduledFor: when,
+      });
+      await this.db.deleteScheduled(clientId);
+      this.notify();
+      return newId;
+    }
+
+    const scheduledFor = when.toISOString();
+    try {
+      await this.submitSchedule('PUT', {
+        clientId,
+        conversationId: row.conversationId,
+        peerUserId: conv.peerUserId,
+        peerEmail: conv.peerEmail || undefined,
+        payload,
+        scheduledFor,
+      });
+    } catch (err) {
+      // 409 not_pending: it was sent or failed while we were away. Learn the real state before the user retries.
+      if (err instanceof ApiError && err.status === 409) await this.reconcileScheduled().catch(() => undefined);
+      throw err;
+    }
+    await this.db.updateScheduled(clientId, { payloadJson: JSON.stringify(payload), scheduledFor });
+    this.notify();
+    return clientId;
+  }
+
+  /** Cancels a scheduled message (or removes a failed one). A message that was already sent turns into a normal sent message. */
+  async cancelScheduledMessage(clientId: string): Promise<void> {
+    const row = await this.db.getScheduled(clientId);
+    if (!row) return;
+    if (row.status === 'pending') {
+      try {
+        await this.api.request<ScheduledItem>('DELETE', '/api/scheduled/' + encodeURIComponent(clientId));
+      } catch (err) {
+        if (err instanceof ApiError && err.code === 'already_sent') {
+          await this.applyScheduleOutcome(clientId, { status: 'sent' });
+          return;
+        }
+        if (!(err instanceof ApiError && err.status === 404)) throw err;
+      }
+    }
+    await this.db.deleteScheduled(clientId);
+    this.notify();
+  }
+
+  /** Asks the server for the state of every scheduled message and applies it. Runs after each (re)connect and sync. */
+  async reconcileScheduled(): Promise<void> {
+    const local = await this.db.listScheduled();
+    if (local.length === 0) return;
+    let items: ScheduledItem[];
+    try {
+      items = (await this.api.request<{ items: ScheduledItem[] }>('GET', '/api/scheduled')).items;
+    } catch {
+      return;
+    }
+    const byId = new Map(items.map((i) => [i.clientId, i]));
+    const staleBefore = Date.now() - 8 * 86_400_000;
+    for (const row of local) {
+      const item = byId.get(row.clientId);
+      if (item) {
+        await this.applyScheduleOutcome(row.clientId, item);
+      } else if (Date.parse(row.scheduledFor) < staleBefore) {
+        // the server forgot it (finished items are deleted after 7 days): nothing left to wait for
+        await this.db.deleteScheduled(row.clientId);
+        this.notify();
+      }
+    }
+  }
+
+  private async applyScheduleOutcome(
+    clientId: string,
+    server: { status: ServerScheduleStatus; failureReason?: string; sentAt?: string },
+  ): Promise<void> {
+    const row = await this.db.getScheduled(clientId);
+    if (!row) return;
+    const action = decideScheduleOutcome(server);
+    if (action.type === 'keep') return;
+    if (action.type === 'delete') {
+      await this.db.deleteScheduled(clientId);
+    } else if (action.type === 'fail') {
+      await this.db.markScheduledFailed(clientId, action.reason);
+    } else {
+      await this.materializeScheduled(row, sentTimeFor(action, new Date().toISOString()));
+    }
+    this.notify();
+  }
+
+  /** A sent scheduled message becomes an ordinary sent message of its chat (same clientId), then the scheduled row goes. */
+  private async materializeScheduled(row: ScheduledRow, createdAt: string): Promise<void> {
+    const stored = await this.session.get();
+    if (!stored) return;
+    const parsed = payloadSchema.safeParse(JSON.parse(row.payloadJson));
+    if (!parsed.success || isControlPayload(parsed.data)) {
+      await this.db.deleteScheduled(row.clientId);
+      return;
+    }
+    const payload = parsed.data;
+    const myIdentity = await this.identity.getOrCreate();
+    const summary = summarizeContent(payload);
+    await this.db.insertOptimisticMessage({
+      clientId: row.clientId,
+      conversationId: row.conversationId,
+      senderId: stored.user.id,
+      senderDeviceId: myIdentity.deviceId,
+      text: summary,
+      kind: payload.type,
+      payloadJson: row.payloadJson,
+      status: 'sent',
+      createdAt,
+      isMine: 1,
+      expiresAt: computeExpiresAt(createdAt, payload.ttl),
+    });
+    const conv = await this.db.getConversation(row.conversationId);
+    if (conv && (!conv.lastMessageAt || conv.lastMessageAt < createdAt)) {
+      await this.db.upsertConversation({
+        id: conv.id,
+        peerUserId: conv.peerUserId,
+        peerName: conv.peerName,
+        peerEmail: conv.peerEmail,
+        lastMessageText: summary,
+        lastMessageAt: createdAt,
+      });
+    }
+    await this.db.deleteScheduled(row.clientId);
+  }
+
   /** Stores the message locally first (optimistic, works offline) and then tries to send it. */
   async sendDirectPayload(params: {
     conversationId: string;
@@ -1696,17 +2004,17 @@ appActive: AppState.currentState === 'active',
     }
   }
 
-  private async transmitDirectPayload(params: {
+  /**
+   * One envelope per device of the recipient and per OTHER device of the sender (PROTOCOL.md section 3).
+   * Shared by the normal send and by scheduling (section 24.1).
+   */
+  private async buildDirectEnvelopes(params: {
     clientId: string;
     peerUserId: string;
     peerEmail?: string;
     payload: PlaintextPayload;
     myIdentity: DeviceIdentity;
-    attempt: number;
-  }): Promise<void> {
-    if (!this.socket?.connected) await this.connect();
-    if (!this.socket?.connected) throw new Error('Offline: queued in outbox');
-
+  }) {
     const targets: TargetDevice[] = [];
     if (params.peerEmail) {
       const lookup = await this.lookupUserByEmail(params.peerEmail);
@@ -1742,6 +2050,21 @@ appActive: AppState.currentState === 'active',
       clientId: params.clientId,
       payload: params.payload,
     });
+    return envelopes;
+  }
+
+  private async transmitDirectPayload(params: {
+    clientId: string;
+    peerUserId: string;
+    peerEmail?: string;
+    payload: PlaintextPayload;
+    myIdentity: DeviceIdentity;
+    attempt: number;
+  }): Promise<void> {
+    if (!this.socket?.connected) await this.connect();
+    if (!this.socket?.connected) throw new Error('Offline: queued in outbox');
+
+    const envelopes = await this.buildDirectEnvelopes(params);
 
     // The server learns only the coarse class. Edits, deletes, reactions and timers are all "control".
     const wireClass = wireClassFor(params.payload);

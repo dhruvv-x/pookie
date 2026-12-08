@@ -203,6 +203,9 @@ export default function SettingsScreen() {
         ) : null}
       </View>
 
+      <AppText variant="title">Scheduled messages</AppText>
+      <Button title="View scheduled messages" variant="secondary" onPress={() => router.push('/scheduled')} />
+
       <AppText variant="title">Blocked contacts</AppText>
       <Button title="Manage blocked contacts" variant="secondary" onPress={() => router.push('/blocked')} />
 

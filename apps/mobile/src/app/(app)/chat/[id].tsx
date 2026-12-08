@@ -21,6 +21,7 @@ import { MessageActionSheet, type SheetAction } from "../../../components/Messag
 import { MessageBubble, summarizeReactions } from "../../../components/MessageBubble";
 import { PollComposer } from "../../../components/PollComposer";
 import { canDeleteForEveryone, canEditNow, timerLabel } from "../../../chat/controlRules";
+import { schedulePresets } from "../../../chat/scheduleRules";
 import type { ConversationRow, MessageRow, PollVoteRow, ReactionRow } from "../../../db/database";
 import { describeError } from "../../../lib/errorMessages";
 import { formatLastSeen } from "../../../lib/time";
@@ -82,6 +83,7 @@ export default function ChatScreen() {
   const [pollVoteRows, setPollVoteRows] = useState<PollVoteRow[]>([]);
   const [attachOpen, setAttachOpen] = useState(false);
   const [pollOpen, setPollOpen] = useState(false);
+  const [scheduleOpen, setScheduleOpen] = useState(false);
   const [actionRow, setActionRow] = useState<MessageRow | null>(null);
   const [forwardRow, setForwardRow] = useState<MessageRow | null>(null);
   const [replyTarget, setReplyTarget] = useState<MessageRow | null>(null);
@@ -593,7 +595,36 @@ export default function ChatScreen() {
         })(); },
       },
   ];
-  const attachActions: ListAction[] = [pollAction, ...directAttachActions];
+  // Phase 11b: schedule the typed text (text only for now; media needs the blob-lifetime rule of PROTOCOL 24.1)
+  const scheduleDraft = async (when: Date) => {
+    setScheduleOpen(false);
+    if (!conv || !draft.trim()) return;
+    setSendError(null);
+    try {
+      await chatService.scheduleContent({
+        conversationId,
+        peerUserId: conv.peerUserId,
+        peerEmail: conv.peerEmail || undefined,
+        peerName: conv.peerName,
+        payload: { v: 1, type: 'text', text: draft.trim() },
+        scheduledFor: when,
+      });
+      setDraft("");
+      Alert.alert('Scheduled', `It will be sent ${when.toLocaleString()}. See Settings > Scheduled messages.`);
+    } catch (e) {
+      setSendError(describeError(e));
+    }
+  };
+  const scheduleAction: ListAction = {
+    key: 'schedule',
+    label: 'Schedule send (typed text)',
+    onPress: () => {
+      setAttachOpen(false);
+      if (!draft.trim() || editing) Alert.alert('Schedule send', 'Type your message first, then choose Schedule send.');
+      else setScheduleOpen(true);
+    },
+  };
+  const attachActions: ListAction[] = [scheduleAction, pollAction, ...directAttachActions];
 
   const sendPollDraft = async (draftPoll: { question: string; options: string[]; multi: boolean }) => {
     try {
@@ -880,6 +911,7 @@ export default function ChatScreen() {
         {draft.trim() ? (
           <Pressable
             onPress={handleSend}
+            onLongPress={editing ? undefined : () => setScheduleOpen(true)}
             style={[styles.sendBtn, { backgroundColor: colors.accent }]}
           >
             <AppText style={{ color: colors.onAccent, fontWeight: "600" }}>
@@ -905,6 +937,12 @@ export default function ChatScreen() {
       <ActionList visible={menuOpen} title={peerLabel} actions={menuActions} onClose={() => setMenuOpen(false)} />
       <ActionList visible={attachOpen} title="Share" actions={attachActions} onClose={() => setAttachOpen(false)} />
       <PollComposer visible={pollOpen} onClose={() => setPollOpen(false)} onSend={(d) => void sendPollDraft(d)} />
+      <ActionList
+        visible={scheduleOpen}
+        title="Send later"
+        actions={scheduleOpen ? schedulePresets(new Date()).map((p) => ({ key: p.key, label: p.label, onPress: () => void scheduleDraft(p.date) })) : []}
+        onClose={() => setScheduleOpen(false)}
+      />
       <ActionList
         visible={reportOpen}
         title={`Report ${peerLabel}`}
