@@ -30,6 +30,10 @@ const contentExtras = {
 
 export const mediaKindSchema = z.enum(['image', 'video', 'audio', 'file']);
 
+/** How an `image` media message is shown: as a sticker or as an animated GIF (docs/PROTOCOL.md section 25). */
+export const mediaDisplaySchema = z.enum(['sticker', 'gif']);
+export type MediaDisplay = z.infer<typeof mediaDisplaySchema>;
+
 export const textPayloadSchema = z.object({
   v: z.literal(1),
   type: z.literal('text'),
@@ -49,6 +53,10 @@ export const mediaPayloadSchema = z.object({
   size: z.number().int().min(0),
   durationMs: z.number().int().min(0).optional(),
   caption: z.string().max(LIMITS.maxTextChars).optional(),
+  /** sticker / GIF presentation of an image (section 25); absent = an ordinary media message */
+  display: mediaDisplaySchema.optional(),
+  width: z.number().int().min(1).max(LIMITS.maxDisplayDimension).optional(),
+  height: z.number().int().min(1).max(LIMITS.maxDisplayDimension).optional(),
   ...contentExtras,
 });
 
@@ -152,12 +160,47 @@ export function wireClassFor(p: PlaintextPayload): 'text' | 'media' | 'control' 
   return p.type === 'media' ? 'media' : 'text';
 }
 
+const STICKER_MIMES: readonly string[] = ['image/webp', 'image/png'];
+
+/**
+ * Why a media payload may NOT be shown as a sticker / GIF, or `null` when it may (docs/PROTOCOL.md section 25.1).
+ * Used by the sender before upload and by receivers before they trust `display`. `display === undefined` is always fine.
+ */
+export function displayProblem(p: {
+  display?: MediaDisplay | undefined;
+  mediaKind: string;
+  mime: string;
+  size: number;
+  width?: number | undefined;
+  height?: number | undefined;
+}): string | null {
+  if (p.display === undefined) return null;
+  if (p.mediaKind !== 'image') return 'only an image can be a sticker or GIF';
+  if (p.width === undefined || p.height === undefined) return 'width and height are required';
+  const mime = p.mime.toLowerCase();
+  if (p.display === 'sticker') {
+    if (!STICKER_MIMES.includes(mime)) return 'a sticker must be a WebP or PNG image';
+    if (p.size > LIMITS.maxStickerBytes) return 'a sticker must be 1 MB or smaller';
+    return null;
+  }
+  if (mime !== 'image/gif') return 'a GIF must be a GIF image';
+  if (p.size > LIMITS.maxMediaBytes) return 'this GIF is too large';
+  return null;
+}
+
+/** The display a RECEIVER applies: `display` when it passes `displayProblem`, else `undefined` (shown as plain media). */
+export function effectiveDisplay(p: Extract<PlaintextPayload, { type: 'media' }>): MediaDisplay | undefined {
+  return p.display !== undefined && displayProblem(p) === null ? p.display : undefined;
+}
+
 /** One-line summary used for the chat list, reply previews and notifications-free UI. Plain ASCII-safe emoji escapes. */
 export function summarizeContent(p: ContentPayload): string {
   switch (p.type) {
     case 'text':
       return p.text;
     case 'media':
+      if (effectiveDisplay(p) === 'sticker') return 'Sticker';
+      if (effectiveDisplay(p) === 'gif') return 'GIF';
       if (p.mediaKind === 'image') return p.caption ? `\u{1F4F7} ${p.caption}` : '\u{1F4F7} Photo';
       if (p.mediaKind === 'video') return p.caption ? `\u{1F3A5} ${p.caption}` : '\u{1F3A5} Video';
       if (p.mediaKind === 'audio') return '\u{1F3A4} Voice note';

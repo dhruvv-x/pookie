@@ -14,6 +14,7 @@ import { config } from './lib/config';
 import { PushService } from './push/pushService';
 import { createSecureKeyValueStore } from './lib/secureStore';
 import { ChatService, type PrivacySettings } from './realtime/socket';
+import { wipeStickerFiles } from './stickers/stickerStore';
 export type { PrivacySettings };
 
 const kv = createSecureKeyValueStore();
@@ -49,5 +50,6 @@ authService.onSignedOut(() => {
   void pushService.clearLocalNotifications();
   chatService.resetBlockedCache();
   void localDb.clearAll();
+  wipeStickerFiles();
   void appLock.reset();
 });

@@ -5,6 +5,8 @@ import { base64ToBytes, bytesToBase64 } from '../lib/base64';
 import { AppState } from 'react-native';
 import { io, type Socket } from 'socket.io-client';
 import {
+  displayProblem,
+  effectiveDisplay,
   isControlPayload,
   LIMITS,
   payloadSchema,
@@ -16,6 +18,7 @@ import {
   type ControlPayload,
   type DeviceInfo,
   type LookupResponse,
+  type MediaDisplay,
   type PlaintextPayload,
   type PrivacyLevel,
   type ReplyRef,
@@ -1417,6 +1420,10 @@ appActive: AppState.currentState === 'active',
         durationMs: base.durationMs,
         caption: base.caption,
         forwarded: true,
+        display: effectiveDisplay(base),
+        width: base.width,
+        height: base.height,
+        sizeHint: base.size,
       });
       return;
     }
@@ -1591,7 +1598,18 @@ appActive: AppState.currentState === 'active',
     caption?: string;
     forwarded?: boolean;
     replyTo?: ReplyRef;
+    /** sticker / GIF look of an image (PROTOCOL.md section 25); needs `width` and `height` */
+    display?: MediaDisplay | undefined;
+    width?: number | undefined;
+    height?: number | undefined;
+    /** size of the file when the caller knows it, to refuse a bad sticker BEFORE the upload */
+    sizeHint?: number | undefined;
   }): Promise<void> {
+    const check = (size: number): void => {
+      const problem = displayProblem({ display: params.display, mediaKind: params.mediaKind, mime: params.mime, size, width: params.width, height: params.height });
+      if (problem) throw new Error(`Cannot send this as a sticker or GIF: ${problem}`);
+    };
+    check(params.sizeHint ?? 0);
     // The chat's timer also bounds the lifetime of the encrypted blob on the server (PROTOCOL.md section 8).
     const chat = await this.db.getConversation(params.conversationId);
     const desc = await encryptAndUploadMedia({
@@ -1604,6 +1622,7 @@ appActive: AppState.currentState === 'active',
       name: params.name,
       durationMs: params.durationMs,
     });
+    check(desc.size);
     await this.sendContentPayload({
       conversationId: params.conversationId,
       peerUserId: params.peerUserId,
@@ -1613,7 +1632,8 @@ appActive: AppState.currentState === 'active',
         v: 1,
         type: 'media',
         ...desc,
-        caption: params.caption,
+        // a sticker or GIF carries no caption
+        ...(params.display ? { display: params.display, width: params.width, height: params.height } : { caption: params.caption }),
         ...(params.forwarded ? { forwarded: true as const } : {}),
         ...(params.replyTo ? { replyTo: params.replyTo } : {}),
       },

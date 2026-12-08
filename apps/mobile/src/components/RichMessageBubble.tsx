@@ -2,7 +2,8 @@ import { useEffect, useState } from 'react';
 import { ActivityIndicator, Image, Linking, Modal, Platform, Pressable, Share, StyleSheet, View } from 'react-native';
 import { useAudioPlayer } from 'expo-audio';
 import { useVideoPlayer, VideoView } from 'expo-video';
-import { payloadSchema, type PlaintextPayload } from '@pookie/shared';
+import { effectiveDisplay, payloadSchema, type PlaintextPayload } from '@pookie/shared';
+import { fitBox } from '../chat/stickerRules';
 import { AppText } from './AppText';
 import { PollBubble } from './PollBubble';
 import type { PollVoteRow } from '../db/database';
@@ -164,6 +165,25 @@ export function RichMessageBubble({ payloadJson, fallbackText, isMine, myId = ''
   }
 
   if (payload.mediaKind === 'image') {
+    // Sticker / GIF (PROTOCOL.md section 25): sized by the sender's width/height; a payload that breaks the rules falls through to a plain photo.
+    const display = effectiveDisplay(payload);
+    if (display) {
+      const box = fitBox(payload.width ?? 1, payload.height ?? 1, display === 'sticker' ? STICKER_MAX : GIF_MAX);
+      return (
+        <View style={styles.card}>
+          <Pressable onPress={display === 'gif' ? () => setFullscreen(true) : undefined}>
+            <Image source={{ uri: localUri }} style={{ width: box.width, height: box.height, borderRadius: display === 'gif' ? 10 : 0 }} resizeMode="contain" />
+          </Pressable>
+          {display === 'gif' ? (
+            <Modal visible={fullscreen} transparent animationType="fade" onRequestClose={() => setFullscreen(false)}>
+              <Pressable style={styles.modalBackdrop} onPress={() => setFullscreen(false)}>
+                <Image source={{ uri: localUri }} style={styles.fullImage} resizeMode="contain" />
+              </Pressable>
+            </Modal>
+          ) : null}
+        </View>
+      );
+    }
     return (
       <View style={styles.card}>
         <Pressable onPress={() => setFullscreen(true)}>
@@ -198,6 +218,10 @@ export function RichMessageBubble({ payloadJson, fallbackText, isMine, myId = ''
     </Pressable>
   );
 }
+
+/** longest side of a sticker / GIF in the chat, in dp */
+const STICKER_MAX = 150;
+const GIF_MAX = 220;
 
 const styles = StyleSheet.create({
   card: { gap: 4 },

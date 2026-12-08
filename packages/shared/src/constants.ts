@@ -61,6 +61,11 @@ export const LIMITS = {
   maxPollOptionChars: 100,
   minPollOptions: 2,
   maxPollOptions: 12,
+  /** stickers and GIFs (docs/PROTOCOL.md section 25) */
+  maxStickerBytes: 1024 * 1024,
+  maxDisplayDimension: 4096,
+  maxSavedStickers: 200,
+  maxRecentStickers: 30,
 } as const;
 
 /** Timers offered in the app (Phase 7). The wire also accepts 90 days. */

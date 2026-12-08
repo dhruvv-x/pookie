@@ -835,3 +835,83 @@ The server returns no ciphertext and no plaintext, so the phone keeps its own co
   TEXT only until a blob-lifetime rule for scheduled media is specified here.
 - **Time choices.** The app offers fixed local-time choices (in 1 hour, today 9 PM, tomorrow 9 AM / 6 PM, in 1 week, only those
   inside the allowed window), so no native date picker is needed. This is UI only; the wire format is unchanged.
+
+## 25. Stickers and GIFs (Phase 11c, part 3a)
+
+A sticker or a GIF is NOT a new kind of message. It is an ordinary encrypted `media` message (section 8) whose payload says
+how the image should be shown. The wire class stays `media`; the server cannot tell a sticker from a photo of the same size.
+This part is entirely local: no new route, no new socket event, no new server field, no contact with any GIF provider.
+
+### 25.1 Payload
+
+The `media` payload (section 18.1) gets three OPTIONAL fields:
+
+| Field | Type | Meaning |
+|---|---|---|
+| `display` | `"sticker"` or `"gif"` | how to show this image; absent = an ordinary media message |
+| `width` | integer 1..4096 | pixel width of the image (needed to lay it out before it is decrypted) |
+| `height` | integer 1..4096 | pixel height of the image |
+
+Rules (`displayProblem` / `effectiveDisplay` in `packages/shared/src/payload.ts`). `display` is only valid when ALL of these hold:
+
+- `mediaKind` is `"image"`, and BOTH `width` and `height` are present.
+- `display = "sticker"`: `mime` is `image/webp` or `image/png` and `size` is at most 1 MiB (`LIMITS.maxStickerBytes`).
+- `display = "gif"`: `mime` is `image/gif` and `size` is at most `LIMITS.maxMediaBytes` (the normal media limit, 100 MiB).
+
+`size` and `mime` are the values inside the payload (the plaintext size), not what the server stores.
+
+- **Sender.** A phone checks the rules before the upload (when it knows the size) and again with the real size after the
+  upload, and does not send a payload that breaks them. A sticker or GIF carries no `caption`.
+- **Receiver.** A receiver that finds a violation does not fail: it ignores `display` and shows the message as plain media.
+  A `width` / `height` outside 1..4096, or a `display` other than the two values, makes the whole payload invalid (it is then
+  shown as an unsupported message, like any payload that does not parse).
+- **Older apps** drop the unknown fields while parsing and show the image as an ordinary photo.
+- Everything that works for `media` works unchanged: reply, reactions, star, delete for me / for everyone, the disappearing
+  timer (also for the blob, section 8), forwarding to a chat or a group (the forwarded copy is re-encrypted and keeps
+  `display`, `width` and `height` only if the rules still hold), and group chats (section 19).
+- Scheduling is not offered for stickers or GIFs (section 24.1: scheduled media is not supported yet).
+
+### 25.2 The local library (never leaves the phone)
+
+- **Table `saved_stickers`** (SQLCipher): `id`, `kind` (`sticker` | `gif`), `fileName`, `mime`, `width`, `height`, `size`,
+  `createdAt`. The image FILE is kept in the app's private storage, folder `stickers`, named `fileName`. Only the file name is
+  stored, because the path of the app folder can change. The files are plain image files (like the decrypted media in the
+  cache), not part of the encrypted database.
+- **Limit:** at most 200 items in total (stickers and GIFs together). Adding a 201st item is refused.
+- **What can be added.** PNG and WebP up to 1 MiB go to "My stickers" (`kind = sticker`), GIF files go to "Saved GIFs"
+  (`kind = gif`, up to the media limit). Anything else is refused. `width` and `height` must be 1..4096. Two ways to add:
+  pick a file (copied as is, never re-encoded, so a GIF keeps its frames), or "Save to My stickers" / "Save GIF" in the
+  long-press menu of a media message that is a PNG, WebP or GIF image and passes the same checks (a sticker or GIF received
+  from someone, or an ordinary PNG).
+- **Delete.** Removes the row, the file and its Recents entry, on this phone only. Messages already sent are not affected.
+- **Recents.** At most 30 references, newest first, no duplicates, in the local `meta` table (key `sticker_recents`). A
+  reference is `b:<id>` (built-in) or `s:<id>` (saved item). A reference is added after a SUCCESSFUL send. A reference whose
+  item no longer exists is not shown.
+- **Sign-out** wipes the database (with the table and Recents) and deletes the `stickers` folder.
+
+### 25.3 Built-in stickers
+
+A small pack of 12 flat PNG stickers (256 x 256, transparent background) lives in the app code
+(`apps/mobile/src/stickers/builtin.ts`) as base64, so there is no asset pipeline and no download. A built-in sticker is written
+to the cache folder when it is sent for the first time, then sent like any other sticker. The server's old `StickerPack`
+model stays unused and no route reads it.
+
+### 25.4 What the user sees
+
+- Composer: "+" menu, "Stickers & GIFs", a sheet with the tabs Recent, Faces (built-in), My stickers and GIFs. Tap sends,
+  long-press on a saved item offers delete, "+" adds a file.
+- Chat: a sticker has no bubble (longest side 150 dp); a GIF sits in a bubble (longest side 220 dp) and opens full screen on
+  tap. The size comes from `width` and `height`. Images are drawn with the platform image view (no new native module).
+- Chat list preview and local search (section 20) read "Sticker" or "GIF", because that is the one-line summary stored with the
+  message.
+
+### 25.5 What the server learns
+
+Nothing new: a `media` message, the size of the encrypted blob and the time (section 12). It does not learn `display`,
+which sticker was used, or anything about the library. Saved items, Recents and the built-in pack are never uploaded.
+
+### 25.6 Not in this part
+
+GIF search through a provider (part 3b, optional, off by default), sticker packs shared between users, creating animated
+WebP stickers, editing a sticker. Whether the platform image view animates every GIF is not part of the protocol; it is
+checked on a real device.

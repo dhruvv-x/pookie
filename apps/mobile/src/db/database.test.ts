@@ -508,3 +508,56 @@ describe('LocalDatabase Phase 11b scheduled messages', () => {
     expect((await db.listScheduled()).map((r) => r.clientId)).toEqual(['keep']);
   });
 });
+
+describe('LocalDatabase Phase 11c stickers and GIFs', () => {
+  const sticker = (id: string, over: Partial<{ kind: 'sticker' | 'gif'; createdAt: string }> = {}) => ({
+    id,
+    kind: over.kind ?? ('sticker' as const),
+    fileName: `${id}.png`,
+    mime: over.kind === 'gif' ? 'image/gif' : 'image/png',
+    width: 256,
+    height: 256,
+    size: 2000,
+    createdAt: over.createdAt ?? '2026-12-01T00:00:00.000Z',
+  });
+
+  it('stores and lists items, newest first, one library at a time', async () => {
+    await db.insertSavedSticker(sticker('a', { createdAt: '2026-12-01T00:00:00.000Z' }));
+    await db.insertSavedSticker(sticker('b', { kind: 'gif', createdAt: '2026-12-02T00:00:00.000Z' }));
+    await db.insertSavedSticker(sticker('c', { createdAt: '2026-12-03T00:00:00.000Z' }));
+    expect((await db.listSavedStickers()).map((r) => r.id)).toEqual(['c', 'b', 'a']);
+    expect((await db.listSavedStickers('sticker')).map((r) => r.id)).toEqual(['c', 'a']);
+    expect((await db.listSavedStickers('gif')).map((r) => r.id)).toEqual(['b']);
+    expect(await db.getSavedSticker('b')).toMatchObject({ kind: 'gif', fileName: 'b.png', width: 256 });
+    expect(await db.getSavedSticker('nope')).toBeNull();
+  });
+
+  it('refuses the 201st item', async () => {
+    for (let i = 0; i < 200; i++) await db.insertSavedSticker(sticker(`s${i}`));
+    expect(await db.countSavedStickers()).toBe(200);
+    await expect(db.insertSavedSticker(sticker('extra'))).rejects.toThrow('sticker_limit');
+    expect(await db.countSavedStickers()).toBe(200);
+  });
+
+  it('delete returns the row (for its file) and drops it from Recents', async () => {
+    await db.insertSavedSticker(sticker('a'));
+    await db.pushRecentSticker('s:a');
+    await db.pushRecentSticker('b:smile');
+    const gone = await db.deleteSavedSticker('a');
+    expect(gone?.fileName).toBe('a.png');
+    expect(await db.getRecentStickerRefs()).toEqual(['b:smile']);
+    expect(await db.deleteSavedSticker('a')).toBeNull();
+  });
+
+  it('keeps Recents newest first without duplicates, at most 30', async () => {
+    expect(await db.getRecentStickerRefs()).toEqual([]);
+    await db.pushRecentSticker('b:a');
+    await db.pushRecentSticker('b:b');
+    await db.pushRecentSticker('b:a');
+    expect(await db.getRecentStickerRefs()).toEqual(['b:a', 'b:b']);
+    for (let i = 0; i < 40; i++) await db.pushRecentSticker(`s:x${i}`);
+    const recents = await db.getRecentStickerRefs();
+    expect(recents).toHaveLength(30);
+    expect(recents[0]).toBe('s:x39');
+  });
+});

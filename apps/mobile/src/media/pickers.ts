@@ -65,3 +65,16 @@ export async function getCurrentCoords(): Promise<{ latitude: number; longitude:
     longitude: pos.coords.longitude,
   };
 }
+
+/** Picks one PNG, WebP or GIF file for the sticker library. The file is copied as is (no re-encoding, so a GIF keeps its frames). */
+export async function pickStickerFile(): Promise<{ uri: string; mime: string; name: string } | null> {
+  const res = await DocumentPicker.getDocumentAsync({
+    type: ['image/png', 'image/webp', 'image/gif'],
+    copyToCacheDirectory: true,
+  });
+  if (res.canceled || !res.assets[0]) return null;
+  const asset = res.assets[0];
+  const ext = asset.name.split('.').pop()?.toLowerCase();
+  const guessed = ext === 'gif' ? 'image/gif' : ext === 'webp' ? 'image/webp' : ext === 'png' ? 'image/png' : 'application/octet-stream';
+  return { uri: asset.uri, mime: asset.mimeType && asset.mimeType !== 'application/octet-stream' ? asset.mimeType : guessed, name: asset.name };
+}

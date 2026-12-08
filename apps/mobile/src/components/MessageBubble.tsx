@@ -1,6 +1,6 @@
 import { memo, useMemo } from 'react';
 import { Pressable, StyleSheet, View } from 'react-native';
-import { isControlPayload, payloadSchema, type ReplyRef } from '@pookie/shared';
+import { effectiveDisplay, isControlPayload, payloadSchema, type ReplyRef } from '@pookie/shared';
 import type { MessageRow, PollVoteRow, ReactionRow } from '../db/database';
 import { useTheme } from '../theme/useTheme';
 import { AppText } from './AppText';
@@ -43,19 +43,19 @@ interface Props {
 /** Everything around one message: quote, "Forwarded", edited / star / timer marks, ticks and reaction chips. */
 function MessageBubbleImpl({ row, mine, myId, peerName, tick, reactions, onPress, onLongPress, onQuotePress, onReactionPress, pollVotes, onPollVote }: Props) {
   const { colors } = useTheme();
-  const fg = mine ? colors.onAccent : colors.text;
 
   const extras = useMemo(() => {
-    if (!row.payloadJson) return { replyTo: undefined as ReplyRef | undefined, forwarded: false };
+    if (!row.payloadJson) return { replyTo: undefined as ReplyRef | undefined, forwarded: false, sticker: false };
     try {
       const parsed = payloadSchema.safeParse(JSON.parse(row.payloadJson));
       if (parsed.success && !isControlPayload(parsed.data)) {
-        return { replyTo: parsed.data.replyTo, forwarded: parsed.data.forwarded === true };
+        const sticker = parsed.data.type === 'media' && effectiveDisplay(parsed.data) === 'sticker';
+        return { replyTo: parsed.data.replyTo, forwarded: parsed.data.forwarded === true, sticker };
       }
     } catch {
       // fall through
     }
-    return { replyTo: undefined, forwarded: false };
+    return { replyTo: undefined, forwarded: false, sticker: false };
   }, [row.payloadJson]);
 
   if (row.kind === 'system') {
@@ -69,6 +69,9 @@ function MessageBubbleImpl({ row, mine, myId, peerName, tick, reactions, onPress
   }
 
   const deleted = row.deletedAt != null || row.kind === 'deleted';
+  // A sticker has no bubble: it sits on the chat background, so its small texts use the muted colour (PROTOCOL.md section 25).
+  const bare = extras.sticker && !deleted;
+  const fg = bare ? colors.textMuted : mine ? colors.onAccent : colors.text;
 
   return (
     <View style={[styles.outer, { alignSelf: mine ? 'flex-end' : 'flex-start' }]}>
@@ -78,9 +81,11 @@ function MessageBubbleImpl({ row, mine, myId, peerName, tick, reactions, onPress
         delayLongPress={250}
         style={[
           styles.bubble,
-          mine
-            ? { backgroundColor: colors.accent }
-            : { backgroundColor: colors.surface, borderColor: colors.border, borderWidth: 1 },
+          bare
+            ? styles.bareBubble
+            : mine
+              ? { backgroundColor: colors.accent }
+              : { backgroundColor: colors.surface, borderColor: colors.border, borderWidth: 1 },
         ]}
       >
         {extras.forwarded && !deleted ? (
@@ -92,7 +97,7 @@ function MessageBubbleImpl({ row, mine, myId, peerName, tick, reactions, onPress
         {extras.replyTo && !deleted ? (
           <Pressable
             onPress={() => onQuotePress(extras.replyTo!.ref)}
-            style={[styles.quote, { borderLeftColor: mine ? colors.onAccent : colors.accent, backgroundColor: mine ? 'rgba(255,255,255,0.18)' : colors.surfaceAlt }]}
+            style={[styles.quote, { borderLeftColor: mine && !bare ? colors.onAccent : colors.accent, backgroundColor: mine && !bare ? 'rgba(255,255,255,0.18)' : colors.surfaceAlt }]}
           >
             <AppText variant="caption" style={{ color: fg, fontWeight: '700' }}>
               {extras.replyTo.senderId === myId ? 'You' : peerName}
@@ -120,7 +125,7 @@ function MessageBubbleImpl({ row, mine, myId, peerName, tick, reactions, onPress
           {tick ? (
             <AppText
               variant="caption"
-              style={{ color: tick.failed ? colors.danger : tick.read ? '#93c5fd' : colors.onAccent, fontSize: 11 }}
+              style={{ color: tick.failed ? colors.danger : tick.read ? '#93c5fd' : bare ? colors.textMuted : colors.onAccent, fontSize: 11 }}
             >
               {tick.text}
             </AppText>
@@ -159,6 +164,7 @@ export const MessageBubble = memo(MessageBubbleImpl);
 const styles = StyleSheet.create({
   outer: { maxWidth: '80%' },
   bubble: { paddingHorizontal: 12, paddingVertical: 8, borderRadius: 14, gap: 4 },
+  bareBubble: { backgroundColor: 'transparent', paddingHorizontal: 0, paddingVertical: 0 },
   quote: { borderLeftWidth: 3, borderRadius: 6, paddingHorizontal: 8, paddingVertical: 4, gap: 1 },
   meta: { flexDirection: 'row', alignSelf: 'flex-end', gap: 6, alignItems: 'center' },
   reactions: { flexDirection: 'row', flexWrap: 'wrap', gap: 4, marginTop: -6, paddingHorizontal: 6 },

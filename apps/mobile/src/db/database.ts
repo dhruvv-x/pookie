@@ -2,6 +2,7 @@
 import type { DeliveryStatus } from '@pookie/shared';
 import { getSodium } from '../auth/sodium';
 import type { KeyValueStore } from '../lib/kvStore';
+import { parseRecents, pushRecent, SAVED_LIMIT } from '../chat/stickerRules';
 
 export interface ConversationRow {
   id: string;
@@ -119,6 +120,21 @@ export interface ScheduledRow {
   scheduledFor: string;
   status: 'pending' | 'failed';
   failureReason: string | null;
+  createdAt: string;
+}
+
+/**
+ * One item of "My stickers / Saved GIFs" (docs/PROTOCOL.md section 25.2). Local only, never sent anywhere. The image file
+ * lives in the app's own storage; the row keeps only its file NAME, because the folder path of an app can change.
+ */
+export interface SavedStickerRow {
+  id: string;
+  kind: 'sticker' | 'gif';
+  fileName: string;
+  mime: string;
+  width: number;
+  height: number;
+  size: number;
   createdAt: string;
 }
 
@@ -358,6 +374,19 @@ export class LocalDatabase {
         createdAt TEXT NOT NULL
       );
       CREATE INDEX IF NOT EXISTS idx_scheduled_conv ON scheduled_messages(conversationId, scheduledFor);
+    `);
+    await db.execAsync(`
+      CREATE TABLE IF NOT EXISTS saved_stickers (
+        id TEXT PRIMARY KEY NOT NULL,
+        kind TEXT NOT NULL,
+        fileName TEXT NOT NULL,
+        mime TEXT NOT NULL,
+        width INTEGER NOT NULL,
+        height INTEGER NOT NULL,
+        size INTEGER NOT NULL,
+        createdAt TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_saved_stickers_kind ON saved_stickers(kind, createdAt);
     `);
     this.ftsReady = await this.setupSearchIndex(db);
     this.db = db;
@@ -1135,6 +1164,62 @@ export class LocalDatabase {
   async deleteScheduled(clientId: string): Promise<void> {
     const db = await this.open();
     await db.runAsync('DELETE FROM scheduled_messages WHERE clientId = ?', [clientId]);
+  }
+
+  // ---------------------------------------------------------------- stickers and GIFs (section 25.2)
+
+  async countSavedStickers(): Promise<number> {
+    const db = await this.open();
+    const row = await db.getFirstAsync<{ n: number }>('SELECT COUNT(*) AS n FROM saved_stickers');
+    return row ? Number(row.n) : 0;
+  }
+
+  /** Adds an item. Throws `sticker_limit` when the library already holds 200 items. */
+  async insertSavedSticker(row: SavedStickerRow): Promise<void> {
+    const db = await this.open();
+    if ((await this.countSavedStickers()) >= SAVED_LIMIT) throw new Error('sticker_limit');
+    await db.runAsync(
+      'INSERT INTO saved_stickers (id, kind, fileName, mime, width, height, size, createdAt) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+      [row.id, row.kind, row.fileName, row.mime, row.width, row.height, row.size, row.createdAt],
+    );
+  }
+
+  /** Newest first; one library only when `kind` is given. */
+  async listSavedStickers(kind?: 'sticker' | 'gif'): Promise<SavedStickerRow[]> {
+    const db = await this.open();
+    if (kind) {
+      return db.getAllAsync<SavedStickerRow>('SELECT * FROM saved_stickers WHERE kind = ? ORDER BY createdAt DESC, id DESC', [kind]);
+    }
+    return db.getAllAsync<SavedStickerRow>('SELECT * FROM saved_stickers ORDER BY createdAt DESC, id DESC');
+  }
+
+  async getSavedSticker(id: string): Promise<SavedStickerRow | null> {
+    const db = await this.open();
+    return db.getFirstAsync<SavedStickerRow>('SELECT * FROM saved_stickers WHERE id = ?', [id]);
+  }
+
+  /** Removes the row and its Recents entry; returns the row so the caller can delete the file. */
+  async deleteSavedSticker(id: string): Promise<SavedStickerRow | null> {
+    const db = await this.open();
+    const row = await this.getSavedSticker(id);
+    if (!row) return null;
+    await db.runAsync('DELETE FROM saved_stickers WHERE id = ?', [id]);
+    const recents = (await this.getRecentStickerRefs()).filter((r) => r !== `s:${id}`);
+    await db.runAsync('INSERT OR REPLACE INTO meta (k, v) VALUES (?, ?)', ['sticker_recents', JSON.stringify(recents)]);
+    return row;
+  }
+
+  /** Recents, newest first (at most 30 refs, see stickerRules). */
+  async getRecentStickerRefs(): Promise<string[]> {
+    const db = await this.open();
+    const row = await db.getFirstAsync<{ v: string }>('SELECT v FROM meta WHERE k = ?', ['sticker_recents']);
+    return parseRecents(row?.v);
+  }
+
+  async pushRecentSticker(ref: string): Promise<void> {
+    const db = await this.open();
+    const next = pushRecent(await this.getRecentStickerRefs(), ref);
+    await db.runAsync('INSERT OR REPLACE INTO meta (k, v) VALUES (?, ?)', ['sticker_recents', JSON.stringify(next)]);
   }
 
   async clearAll(): Promise<void> {

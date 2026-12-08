@@ -13,15 +13,17 @@ import {
   View,
 } from "react-native";
 import { AudioModule, RecordingPresets, useAudioRecorder } from "expo-audio";
-import { DISAPPEARING_UI_PRESETS, REPORT_REASONS, type ReportReason } from "@pookie/shared";
+import { DISAPPEARING_UI_PRESETS, payloadSchema, REPORT_REASONS, type PlaintextPayload, type ReportReason } from "@pookie/shared";
 import { AppText } from "../../../components/AppText";
 import { ActionList, type ListAction } from "../../../components/ActionList";
 import { ForwardPicker } from "../../../components/ForwardPicker";
 import { MessageActionSheet, type SheetAction } from "../../../components/MessageActionSheet";
 import { MessageBubble, summarizeReactions } from "../../../components/MessageBubble";
 import { PollComposer } from "../../../components/PollComposer";
+import { StickerSheet } from "../../../components/StickerSheet";
 import { canDeleteForEveryone, canEditNow, timerLabel } from "../../../chat/controlRules";
 import { schedulePresets } from "../../../chat/scheduleRules";
+import { savedKindFor } from "../../../chat/stickerRules";
 import type { ConversationRow, MessageRow, PollVoteRow, ReactionRow } from "../../../db/database";
 import { describeError } from "../../../lib/errorMessages";
 import { formatLastSeen } from "../../../lib/time";
@@ -32,6 +34,7 @@ import {
   pickImageOrVideo,
 } from "../../../media/pickers";
 import { chatService, localDb } from "../../../services";
+import { addSavedFromFile, stickerErrorText, type SendableSticker } from "../../../stickers/stickerStore";
 import { useAuthStore } from "../../../store/authStore";
 import { useTheme } from "../../../theme/useTheme";
 
@@ -84,6 +87,7 @@ export default function ChatScreen() {
   const [attachOpen, setAttachOpen] = useState(false);
   const [pollOpen, setPollOpen] = useState(false);
   const [scheduleOpen, setScheduleOpen] = useState(false);
+  const [stickersOpen, setStickersOpen] = useState(false);
   const [actionRow, setActionRow] = useState<MessageRow | null>(null);
   const [forwardRow, setForwardRow] = useState<MessageRow | null>(null);
   const [replyTarget, setReplyTarget] = useState<MessageRow | null>(null);
@@ -396,6 +400,54 @@ export default function ChatScreen() {
     ]);
   };
 
+  // Phase 11c: a received (or own) PNG / WebP / GIF image can be kept in "My stickers" / "Saved GIFs" (PROTOCOL.md section 25.2)
+  type MediaPayload = Extract<PlaintextPayload, { type: "media" }>;
+  const savableImage = (row: MessageRow): MediaPayload | null => {
+    if (!row.payloadJson) return null;
+    try {
+      const parsed = payloadSchema.safeParse(JSON.parse(row.payloadJson));
+      if (parsed.success && parsed.data.type === "media" && parsed.data.mediaKind === "image" && savedKindFor(parsed.data.mime)) return parsed.data;
+    } catch {
+      // not a media message
+    }
+    return null;
+  };
+
+  const saveImageAsSticker = async (p: MediaPayload) => {
+    try {
+      const uri = await chatService.resolveMediaUri(p);
+      const saved = await addSavedFromFile(localDb, { uri, mime: p.mime, width: p.width, height: p.height });
+      Alert.alert("Saved", saved.kind === "gif" ? "Added to GIFs." : "Added to My stickers.");
+    } catch (e) {
+      Alert.alert("Could not save", stickerErrorText(e));
+    }
+  };
+
+  const sendSticker = async (item: SendableSticker) => {
+    if (!conv) return;
+    setSendError(null);
+    try {
+      await chatService.sendMediaFile({
+        conversationId,
+        peerUserId: conv.peerUserId,
+        peerEmail: conv.peerEmail || undefined,
+        peerName: conv.peerName,
+        localUri: item.uri,
+        mediaKind: "image",
+        mime: item.mime,
+        name: item.name,
+        display: item.display,
+        width: item.width,
+        height: item.height,
+        sizeHint: item.size,
+      });
+      setNearBottom(true);
+      await localDb.pushRecentSticker(item.ref).catch(() => undefined);
+    } catch (e) {
+      setSendError(describeError(e));
+    }
+  };
+
   const buildActions = (row: MessageRow): SheetAction[] => {
     const close = () => setActionRow(null);
     const deleted = row.deletedAt != null || row.kind === "deleted";
@@ -412,6 +464,14 @@ export default function ChatScreen() {
         },
       });
       list.push({ key: "forward", label: "Forward", onPress: () => { close(); setForwardRow(row); } });
+      const savable = savableImage(row);
+      if (savable) {
+        list.push({
+          key: "saveSticker",
+          label: savedKindFor(savable.mime) === "gif" ? "Save GIF" : "Save to My stickers",
+          onPress: () => { close(); void saveImageAsSticker(savable); },
+        });
+      }
       if (canEditNow(row)) {
         list.push({
           key: "edit",
@@ -624,7 +684,15 @@ export default function ChatScreen() {
       else setScheduleOpen(true);
     },
   };
-  const attachActions: ListAction[] = [scheduleAction, pollAction, ...directAttachActions];
+  const stickersAction: ListAction = {
+    key: 'stickers',
+    label: 'Stickers & GIFs',
+    onPress: () => {
+      setAttachOpen(false);
+      setStickersOpen(true);
+    },
+  };
+  const attachActions: ListAction[] = [...(conv ? [stickersAction] : []), scheduleAction, pollAction, ...directAttachActions];
 
   const sendPollDraft = async (draftPoll: { question: string; options: string[]; multi: boolean }) => {
     try {
@@ -962,6 +1030,8 @@ export default function ChatScreen() {
         }}
         onClose={() => setActionRow(null)}
       />
+
+      <StickerSheet visible={stickersOpen} db={localDb} onClose={() => setStickersOpen(false)} onSend={(item) => void sendSticker(item)} />
 
       <ForwardPicker
         visible={forwardRow != null}
