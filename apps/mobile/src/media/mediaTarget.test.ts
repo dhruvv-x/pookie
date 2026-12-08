@@ -24,6 +24,17 @@ describe('mediaTarget', () => {
     expect(mediaUploadQuery({ peerUserId: 'x' })).not.toContain('groupId');
   });
 
+  it('adds the chat timer when there is one', () => {
+    expect(mediaUploadQuery({ groupId: 'x' }, 86400)).toBe('groupId=x&expiresInSeconds=86400');
+    expect(mediaUploadQuery({ peerUserId: 'x' }, 604800)).toBe('peerId=x&expiresInSeconds=604800');
+  });
+
+  it('leaves the timer out when it is off or missing', () => {
+    expect(mediaUploadQuery({ peerUserId: 'x' })).toBe('peerId=x');
+    expect(mediaUploadQuery({ peerUserId: 'x' }, 0)).toBe('peerId=x');
+    expect(mediaUploadQuery({ peerUserId: 'x' }, undefined)).toBe('peerId=x');
+  });
+
   it('escapes the id', () => {
     expect(mediaUploadQuery({ groupId: 'a&b=c' })).toBe('groupId=a%26b%3Dc');
   });

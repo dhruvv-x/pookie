@@ -11,7 +11,11 @@ export function mediaTargetFor(conversationId: string, peerUserId: string): Medi
   return isGroupConversationId(conversationId) ? { groupId: conversationId.slice(2) } : { peerUserId };
 }
 
-/** Query string of `POST /api/media/upload`: exactly one of `peerId` / `groupId`. */
-export function mediaUploadQuery(target: MediaTarget): string {
-  return 'groupId' in target ? `groupId=${encodeURIComponent(target.groupId)}` : `peerId=${encodeURIComponent(target.peerUserId)}`;
+/**
+ * Query string of `POST /api/media/upload`: exactly one of `peerId` / `groupId`, plus `expiresInSeconds` when the chat
+ * has a disappearing timer, so the server removes the blob together with the message (PROTOCOL.md section 8).
+ */
+export function mediaUploadQuery(target: MediaTarget, expiresInSeconds?: number): string {
+  const base = 'groupId' in target ? `groupId=${encodeURIComponent(target.groupId)}` : `peerId=${encodeURIComponent(target.peerUserId)}`;
+  return expiresInSeconds !== undefined && expiresInSeconds > 0 ? `${base}&expiresInSeconds=${Math.floor(expiresInSeconds)}` : base;
 }

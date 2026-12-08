@@ -131,6 +131,21 @@ resumable multipart upload from the list above are a later upgrade.
 - The server learns nothing new: it already knows the group id and member list (section 19) and sees blob size and
   upload/download timing (above).
 
+**Blob lifetime and cleanup (Phase 11c).**
+- `POST /api/media/upload` takes an optional `expiresInSeconds` (positive integer). The device sends the chat's
+  disappearing timer (section 18.4) when one is set. `Media.expiresAt = upload time + min(MESSAGE_RETENTION_DAYS,
+  expiresInSeconds)`; without it, `MESSAGE_RETENTION_DAYS`. A bad value is `400`. The server already learns this
+  lifetime from `expiresInSeconds` on the message itself (section 18.5), so nothing new leaks.
+- The Mongo TTL index removes the `Media` row at `expiresAt`. From then on `GET /api/media/:id` answers `404`, so the
+  blob is unreachable at once. The ciphertext FILE is removed by a background sweep, because a TTL index cannot
+  touch the blob store.
+- **Orphan sweep.** Every 5 minutes each server instance lists the blob store and deletes every blob that has no
+  `Media` row and is older than 30 minutes (the grace covers an upload that is still being registered, and a crash
+  between storing the bytes and writing the row). At most 500 blobs are deleted per run. If the database cannot be
+  read, nothing is deleted. Deleting is idempotent, so several instances running the sweep at the same time is safe.
+- A blob whose message was never sent (upload, then cancel) stays until `expiresAt`: the server is blind and cannot
+  tell which blob belongs to which message.
+
 ## 9. Scheduled messages
 
 Encrypted on the device at schedule time and stored as ciphertext (`ScheduledMessage`); the server releases it at
@@ -457,13 +472,14 @@ less than 15 minutes old.
   already expired is not stored and not notified.
 - Changing the timer does not affect messages already sent. Starring does not exempt a message from expiry.
 - Limits: a screenshot, a forward made before expiry, or a peer that modifies the app can keep a copy; the timer is a
-  cooperative privacy feature, not a guarantee. The encrypted media blob on the server is not deleted when the chat
-  message expires (it is bound to `MESSAGE_RETENTION_DAYS` / blob cleanup, Phase 11).
+  cooperative privacy feature, not a guarantee. The encrypted media blob on the server expires with the message: the
+  device sends the timer as `expiresInSeconds` with the upload and the server sweeps the blob after it expires
+  (section 8, "Blob lifetime and cleanup").
 
 ### 18.5 What the server learns from Phase 7
 
 Nothing new except what section 12 lists: that a `control` message exists and when it was sent, and the timer length
-through `expiresAt`. It cannot tell an edit from a delete, a reaction or a timer change, and it never sees `ref`,
+through `expiresAt` (a media blob's `expiresAt` equals its message's, section 8). It cannot tell an edit from a delete, a reaction or a timer change, and it never sees `ref`,
 `replyTo`, `forwarded`, stars or text.
 
 ## 19. Groups in detail (Phase 8)

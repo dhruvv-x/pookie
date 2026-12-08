@@ -8,6 +8,7 @@ import { Media } from '../models/Media';
 import type { AuthDeps } from '../services/auth';
 import type { BlobStore } from '../services/blobStore';
 import { canAccessMedia, planMediaUpload } from '../services/mediaAccess';
+import { computeMediaExpiry, parseMediaTtl } from '../services/mediaCleanup';
 import type { GroupStore } from '../stores/types';
 import { badRequest, forbidden, notFound } from '../utils/errors';
 
@@ -39,6 +40,7 @@ export function createMediaRouter(auth: AuthDeps, media: MediaDeps): Router {
       const groupId = typeof req.query.groupId === 'string' ? req.query.groupId : undefined;
       if (peerId !== undefined && !isValidObjectId(peerId)) throw badRequest('peerId is invalid');
       if (groupId !== undefined && !isValidObjectId(groupId)) throw badRequest('groupId is invalid');
+      const ttl = parseMediaTtl(typeof req.query.expiresInSeconds === 'string' ? req.query.expiresInSeconds : undefined);
       const body: unknown = req.body;
       if (!Buffer.isBuffer(body) || body.length === 0) throw badRequest('Empty upload');
       if (body.length > LIMITS.maxMediaBytes) throw badRequest('File too large');
@@ -54,7 +56,7 @@ export function createMediaRouter(auth: AuthDeps, media: MediaDeps): Router {
           sha256: createHash('sha256').update(body).digest('hex'),
           allowedUsers: plan.allowedUsers,
           ...(plan.group ? { group: plan.group } : {}),
-          expiresAt: new Date(Date.now() + media.retentionDays * 86_400_000),
+          expiresAt: computeMediaExpiry(new Date(), media.retentionDays, ttl),
         });
         res.status(201).json({ mediaId: String(doc._id), sizeBytes: body.length });
       } catch (err) {

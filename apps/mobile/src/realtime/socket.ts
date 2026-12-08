@@ -1578,9 +1578,12 @@ appActive: AppState.currentState === 'active',
     forwarded?: boolean;
     replyTo?: ReplyRef;
   }): Promise<void> {
+    // The chat's timer also bounds the lifetime of the encrypted blob on the server (PROTOCOL.md section 8).
+    const chat = await this.db.getConversation(params.conversationId);
     const desc = await encryptAndUploadMedia({
       session: this.session,
       target: mediaTargetFor(params.conversationId, params.peerUserId),
+      expiresInSeconds: chat && chat.disappearSeconds > 0 ? chat.disappearSeconds : undefined,
       localUri: params.localUri,
       mediaKind: params.mediaKind,
       mime: params.mime,

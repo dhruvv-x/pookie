@@ -1,7 +1,10 @@
 import http from 'node:http';
 import { createApp } from './app';
 import { createIoNotifier, initSockets } from './realtime/sockets';
+import { createDiskBlobStore } from './services/blobStore';
+import { startMediaCleanup } from './services/mediaCleanup';
 import { startScheduler } from './services/scheduler';
+import { createMongoMediaKeyStore } from './stores/mediaKeys';
 import { createMongoScheduledStore } from './stores/mongo';
 import { buildDeps, buildRealtimeDeps } from './services/container';
 import { connectDB, disconnectDB } from './config/db';
@@ -29,11 +32,15 @@ async function start(): Promise<void> {
     messaging: { ...realtimeDeps.messaging, notifier: createIoNotifier(io) },
   });
 
+  // Deletes encrypted blobs whose Media row is gone (PROTOCOL.md section 8, "Blob lifetime and cleanup").
+  const mediaCleanup = startMediaCleanup({ blobs: createDiskBlobStore(env.MEDIA_DIR), media: createMongoMediaKeyStore() });
+
   server.listen(env.PORT, () => logger.info(`pookie server listening on :${env.PORT}`));
 
   const shutdown = (signal: string) => {
     logger.info({ signal }, 'shutting down');
     scheduler.stop();
+    mediaCleanup.stop();
     void io.close(); // closes sockets and the http server
     server.close(async () => {
       await Promise.allSettled([disconnectDB(), disconnectRedis()]);

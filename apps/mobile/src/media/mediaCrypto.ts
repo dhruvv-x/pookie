@@ -20,6 +20,8 @@ export async function encryptAndUploadMedia(params: {
   session: SessionManager;
   /** one peer (1:1 chat) or a group (PROTOCOL.md section 8) */
   target: MediaTarget;
+  /** the chat's disappearing timer: the server removes the blob when the message expires */
+  expiresInSeconds?: number | undefined;
   localUri: string;
   mediaKind: 'image' | 'video' | 'audio' | 'file';
   mime: string;
@@ -46,7 +48,7 @@ export async function encryptAndUploadMedia(params: {
   const cipherBytes = sodium.crypto_aead_xchacha20poly1305_ietf_encrypt(plainBytes, null, null, nonce, fileKey);
 
   const token = await params.session.getFreshAccessToken();
-  const res = await fetch(`${config.apiUrl}/api/media/upload?${mediaUploadQuery(params.target)}`, {
+  const res = await fetch(`${config.apiUrl}/api/media/upload?${mediaUploadQuery(params.target, params.expiresInSeconds)}`, {
     method: 'POST',
     headers: {
       Authorization: `Bearer ${token}`,
