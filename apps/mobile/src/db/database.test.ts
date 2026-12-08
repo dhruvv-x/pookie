@@ -91,6 +91,63 @@ describe('LocalDatabase Phase 7', () => {
     expect(await db.setReaction('m1', PEER, '\u{1F64F}', '2026-01-01T00:00:03.500Z')).toBe(false);
   });
 
+  describe('poll votes (docs/PROTOCOL.md section 23)', () => {
+    const poll = JSON.stringify({ v: 1, type: 'poll', question: 'Lunch?', options: ['Pizza', 'Sushi', 'Salad'], multi: true });
+    const addPoll = (id = 'p1') => db.upsertIncomingMessage(msg(id, { kind: 'poll', text: 'Lunch?', payloadJson: poll }));
+
+    it('one vote per voter, newest wins, choices stored sorted and unique', async () => {
+      await addPoll();
+      expect(await db.setPollVote('p1', PEER, [2, 0, 2], '2026-01-01T00:00:01.000Z')).toBe(true);
+      expect(await db.setPollVote('p1', PEER, [1], '2026-01-01T00:00:00.500Z')).toBe(false); // stale
+      expect(await db.setPollVote('p1', ME, [1], '2026-01-01T00:00:02.000Z')).toBe(true);
+      expect((await db.listPollVotes(CONV)).map((v) => [v.voterId, v.choices])).toEqual([
+        [PEER, [0, 2]],
+        [ME, [1]],
+      ]);
+      expect(await db.setPollVote('p1', PEER, [1], '2026-01-01T00:00:03.000Z')).toBe(true);
+      expect((await db.listPollVotes(CONV)).find((v) => v.voterId === PEER)?.choices).toEqual([1]);
+    });
+
+    it('a withdrawal is hidden from the list but blocks a late older vote', async () => {
+      await addPoll();
+      await db.setPollVote('p1', PEER, [0], '2026-01-01T00:00:01.000Z');
+      await db.setPollVote('p1', PEER, [], '2026-01-01T00:00:03.000Z');
+      expect(await db.listPollVotes(CONV)).toHaveLength(0);
+      expect(await db.getPollVoteTs('p1', PEER)).toBe('2026-01-01T00:00:03.000Z');
+      expect(await db.setPollVote('p1', PEER, [2], '2026-01-01T00:00:02.000Z')).toBe(false);
+      expect(await db.listPollVotes(CONV)).toHaveLength(0);
+    });
+
+    it('only lists votes of polls in the asked chat', async () => {
+      await addPoll();
+      await db.upsertIncomingMessage(msg('p2', { kind: 'poll', text: 'x', payloadJson: poll, conversationId: 'other-conv' }));
+      await db.setPollVote('p1', PEER, [0], '2026-01-01T00:00:01.000Z');
+      await db.setPollVote('p2', PEER, [1], '2026-01-01T00:00:01.000Z');
+      expect((await db.listPollVotes(CONV)).map((v) => v.target)).toEqual(['p1']);
+    });
+
+    it('delete for everyone, delete for me and expiry remove the votes', async () => {
+      for (const id of ['p1', 'p2', 'p3']) {
+        await addPoll(id);
+        await db.setPollVote(id, PEER, [0], '2026-01-01T00:00:01.000Z');
+      }
+      await db.applyDelete('p1', '2026-01-01T00:02:00.000Z');
+      await db.hideMessage('p2');
+      expect(await db.listPollVotes(CONV)).toHaveLength(1);
+      expect(await db.getPollVoteTs('p1', PEER)).toBeNull();
+      expect(await db.getPollVoteTs('p2', PEER)).toBeNull();
+      await db.upsertIncomingMessage(msg('p4', { kind: 'poll', text: 'e', payloadJson: poll, expiresAt: '2026-01-01T00:05:00.000Z' }));
+      await db.setPollVote('p4', PEER, [1], '2026-01-01T00:00:01.000Z');
+      await db.purgeExpired('2026-01-01T00:06:00.000Z');
+      expect(await db.getPollVoteTs('p4', PEER)).toBeNull();
+    });
+
+    it('a poll is not part of local text search', async () => {
+      await addPoll();
+      expect(await db.searchMessages('Lunch')).toHaveLength(0);
+    });
+  });
+
   it('edit replaces text and payload, keeps reply/forward fields, and only touches text rows', async () => {
     const payloadJson = JSON.stringify({ v: 1, type: 'text', text: 'hello', replyTo: { ref: 'abcdefgh', senderId: ME, preview: 'q' } });
     await db.upsertIncomingMessage(msg('m1', { payloadJson }));

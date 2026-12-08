@@ -82,3 +82,57 @@ describe('summaries', () => {
     expect(long.endsWith('…')).toBe(true);
   });
 });
+
+describe('polls (docs/PROTOCOL.md section 23)', () => {
+  const poll = { v: 1, type: 'poll', question: 'Lunch?', options: ['Pizza', 'Sushi'], multi: false };
+
+  it('accepts a valid poll with the usual content extras', () => {
+    expect(payloadSchema.safeParse(poll).success).toBe(true);
+    expect(payloadSchema.safeParse({ ...poll, multi: true, ttl: 86_400, forwarded: true }).success).toBe(true);
+  });
+
+  it('trims the question and options and rejects empty ones', () => {
+    const parsed = payloadSchema.safeParse({ ...poll, question: '  Lunch?  ', options: [' a ', 'b'] });
+    expect(parsed.success).toBe(true);
+    if (parsed.success && parsed.data.type === 'poll') {
+      expect(parsed.data.question).toBe('Lunch?');
+      expect(parsed.data.options).toEqual(['a', 'b']);
+    }
+    expect(payloadSchema.safeParse({ ...poll, question: '   ' }).success).toBe(false);
+    expect(payloadSchema.safeParse({ ...poll, options: ['a', '  '] }).success).toBe(false);
+  });
+
+  it('enforces the option count, lengths and the multi flag', () => {
+    expect(payloadSchema.safeParse({ ...poll, options: ['only one'] }).success).toBe(false);
+    expect(payloadSchema.safeParse({ ...poll, options: Array.from({ length: 12 }, (_, i) => `o${i}`) }).success).toBe(true);
+    expect(payloadSchema.safeParse({ ...poll, options: Array.from({ length: 13 }, (_, i) => `o${i}`) }).success).toBe(false);
+    expect(payloadSchema.safeParse({ ...poll, question: 'q'.repeat(201) }).success).toBe(false);
+    expect(payloadSchema.safeParse({ ...poll, options: ['a', 'x'.repeat(101)] }).success).toBe(false);
+    expect(payloadSchema.safeParse({ v: 1, type: 'poll', question: 'Lunch?', options: ['Pizza', 'Sushi'] }).success).toBe(false); // multi is required
+  });
+
+  it('validates a vote', () => {
+    const vote = { v: 1, type: 'poll_vote', target: ref, choices: [0, 2] };
+    expect(payloadSchema.safeParse(vote).success).toBe(true);
+    expect(payloadSchema.safeParse({ ...vote, choices: [] }).success).toBe(true); // withdraw
+    expect(payloadSchema.safeParse({ ...vote, choices: [12] }).success).toBe(false);
+    expect(payloadSchema.safeParse({ ...vote, choices: [-1] }).success).toBe(false);
+    expect(payloadSchema.safeParse({ ...vote, choices: [0.5] }).success).toBe(false);
+    expect(payloadSchema.safeParse({ ...vote, target: 'x' }).success).toBe(false);
+    expect(payloadSchema.safeParse({ ...vote, choices: Array.from({ length: 13 }, () => 0) }).success).toBe(false);
+  });
+
+  it('a poll travels as class "text" and a vote as "control", so the server cannot tell them apart from the rest', () => {
+    expect(wireClassFor(payloadSchema.parse(poll))).toBe('text');
+    const vote = payloadSchema.parse({ v: 1, type: 'poll_vote', target: ref, choices: [1] });
+    expect(wireClassFor(vote)).toBe('control');
+    expect(isControlPayload(vote)).toBe(true);
+    expect(isControlPayload(payloadSchema.parse(poll))).toBe(false);
+  });
+
+  it('summarises a poll for the chat list', () => {
+    const p = payloadSchema.parse(poll);
+    if (p.type !== 'poll') throw new Error('expected poll');
+    expect(summarizeContent(p)).toContain('Lunch?');
+  });
+});

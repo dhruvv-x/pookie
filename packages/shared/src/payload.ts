@@ -71,6 +71,20 @@ export const locationPayloadSchema = z.object({
   ...contentExtras,
 });
 
+/** A poll (class `text` on the wire). Options are identified by their index; a poll is immutable. docs/PROTOCOL.md section 23. */
+export const pollPayloadSchema = z.object({
+  v: z.literal(1),
+  type: z.literal('poll'),
+  question: z.string().trim().min(1).max(LIMITS.maxPollQuestionChars),
+  options: z
+    .array(z.string().trim().min(1).max(LIMITS.maxPollOptionChars))
+    .min(LIMITS.minPollOptions)
+    .max(LIMITS.maxPollOptions),
+  /** true = a voter may pick several options */
+  multi: z.boolean(),
+  ...contentExtras,
+});
+
 /** control: replace the text of one of the SENDER'S OWN text messages. */
 export const editPayloadSchema = z.object({
   v: z.literal(1),
@@ -101,19 +115,31 @@ export const timerPayloadSchema = z.object({
   seconds: disappearingSecondsSchema,
 });
 
+/** control: the sender's vote on a poll. `choices` are option indexes; `[]` withdraws the vote. Last-writer-wins per voter. */
+export const pollVotePayloadSchema = z.object({
+  v: z.literal(1),
+  type: z.literal('poll_vote'),
+  target: refSchema,
+  choices: z.array(z.number().int().min(0).max(LIMITS.maxPollOptions - 1)).max(LIMITS.maxPollOptions),
+});
+
 export const payloadSchema = z.discriminatedUnion('type', [
   textPayloadSchema,
   mediaPayloadSchema,
   contactPayloadSchema,
   locationPayloadSchema,
+  pollPayloadSchema,
   editPayloadSchema,
   deletePayloadSchema,
   reactionPayloadSchema,
   timerPayloadSchema,
+  pollVotePayloadSchema,
 ]);
 
 export type PlaintextPayload = z.infer<typeof payloadSchema>;
-export type ContentPayload = Extract<PlaintextPayload, { type: 'text' | 'media' | 'contact' | 'location' }>;
+export type PollPayload = z.infer<typeof pollPayloadSchema>;
+export type PollVotePayload = z.infer<typeof pollVotePayloadSchema>;
+export type ContentPayload = Extract<PlaintextPayload, { type: 'text' | 'media' | 'contact' | 'location' | 'poll' }>;
 export type ControlPayload = Extract<PlaintextPayload, { type: (typeof CONTROL_TYPES)[number] }>;
 
 export function isControlPayload(p: PlaintextPayload): p is ControlPayload {
@@ -140,6 +166,8 @@ export function summarizeContent(p: ContentPayload): string {
       return `\u{1F464} Contact: ${p.name}`;
     case 'location':
       return p.liveUntil ? '\u{1F4CD} Live location' : `\u{1F4CD} ${p.label || 'Location'}`;
+    case 'poll':
+      return `\u{1F4CA} ${p.question}`;
   }
 }
 

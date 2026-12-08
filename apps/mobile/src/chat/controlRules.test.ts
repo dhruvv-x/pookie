@@ -98,3 +98,50 @@ describe('UI rules', () => {
     expect([0, 86_400, 604_800].map(timerLabel)).toEqual(['Off', '24 hours', '7 days']);
   });
 });
+
+describe('decideControl: poll votes (docs/PROTOCOL.md section 23)', () => {
+  const vote = (choices: number[]): ControlPayload => ({ v: 1, type: 'poll_vote', target: ref, choices });
+  const pollTarget = { kind: 'poll', poll: { optionCount: 3, multi: false } };
+
+  it('lets any participant vote, the creator included, and normalizes the choices', () => {
+    expect(decideControl(vote([1]), ctx({ senderId: bob, target: pollTarget }))).toEqual({ action: 'vote', target: ref, choices: [1] });
+    expect(decideControl(vote([2]), ctx({ senderId: alice, target: pollTarget }))).toEqual({ action: 'vote', target: ref, choices: [2] });
+    const multiTarget = { kind: 'poll', poll: { optionCount: 4, multi: true } };
+    expect(decideControl(vote([3, 0]), ctx({ senderId: bob, target: multiTarget }))).toEqual({ action: 'vote', target: ref, choices: [0, 3] });
+  });
+
+  it('a withdrawal ([]) is a valid vote', () => {
+    expect(decideControl(vote([]), ctx({ senderId: bob, target: pollTarget }))).toEqual({ action: 'vote', target: ref, choices: [] });
+  });
+
+  it('refuses a vote that does not fit the poll, as a whole', () => {
+    const c = ctx({ senderId: bob, target: pollTarget });
+    expect(decideControl(vote([3]), c)).toEqual({ action: 'ignore', reason: 'invalid_vote' });
+    expect(decideControl(vote([0, 1]), c)).toEqual({ action: 'ignore', reason: 'invalid_vote' }); // single choice
+    expect(decideControl(vote([1, 1]), ctx({ senderId: bob, target: { kind: 'poll', poll: { optionCount: 3, multi: true } } }))).toEqual({
+      action: 'ignore',
+      reason: 'invalid_vote',
+    });
+  });
+
+  it('only votes on polls: other kinds, deleted polls, unreadable polls and other chats are refused', () => {
+    expect(decideControl(vote([0]), ctx({ target: { kind: 'text' } }))).toEqual({ action: 'ignore', reason: 'not_poll' });
+    expect(decideControl(vote([0]), ctx({ target: { ...pollTarget, deletedAt: '2026-01-01T00:00:00.000Z' } }))).toEqual({
+      action: 'ignore',
+      reason: 'deleted',
+    });
+    expect(decideControl(vote([0]), ctx({ target: { kind: 'poll', poll: null } }))).toEqual({ action: 'ignore', reason: 'bad_poll' });
+    expect(decideControl(vote([0]), ctx({ target: { ...pollTarget, conversationId: 'other' } }))).toEqual({
+      action: 'ignore',
+      reason: 'wrong_conversation',
+    });
+  });
+
+  it('waits when the poll is not stored yet, and ignores a stale vote', () => {
+    expect(decideControl(vote([0]), ctx({ target: null }))).toEqual({ action: 'wait' });
+    const stale = ctx({ target: pollTarget, voteUpdatedAt: '2026-01-02T00:00:00.000Z' }); // same time as createdAt
+    expect(decideControl(vote([0]), stale)).toEqual({ action: 'ignore', reason: 'stale_vote' });
+    const newer = ctx({ target: pollTarget, voteUpdatedAt: '2026-01-01T00:00:00.000Z' });
+    expect(decideControl(vote([0]), newer)).toEqual({ action: 'vote', target: ref, choices: [0] });
+  });
+});

@@ -1,5 +1,6 @@
 import type { ControlPayload } from '@pookie/shared';
 import { LIMITS } from '@pookie/shared';
+import { isValidVote, normalizeChoices, type PollInfo } from './poll';
 
 /**
  * Pure decision logic for incoming `class: "control"` payloads (docs/PROTOCOL.md section 18).
@@ -13,6 +14,8 @@ export interface ControlTarget {
   kind: string;
   deletedAt: string | null;
   editedAt: string | null;
+  /** only for `kind === 'poll'`: what the receiver parsed out of the stored poll payload (null = unreadable) */
+  poll?: PollInfo | null;
 }
 
 export type ControlDecision =
@@ -20,6 +23,7 @@ export type ControlDecision =
   | { action: 'delete'; target: string }
   | { action: 'react'; target: string; emoji: string | null }
   | { action: 'timer'; seconds: number }
+  | { action: 'vote'; target: string; choices: number[] }
   | { action: 'wait' } // target not stored yet: keep the control and apply it when the message arrives
   | { action: 'ignore'; reason: string };
 
@@ -33,6 +37,8 @@ export interface ControlContext {
   target: ControlTarget | null;
   /** timestamp of the last timer change we applied to this conversation */
   timerUpdatedAt: string | null;
+  /** timestamp of the sender's current stored vote on the target poll (last-writer-wins) */
+  voteUpdatedAt?: string | null;
 }
 
 export function decideControl(control: ControlPayload, ctx: ControlContext): ControlDecision {
@@ -63,6 +69,14 @@ export function decideControl(control: ControlPayload, ctx: ControlContext): Con
       // Either participant may react to any visible message of the chat (including their own).
       if (t.deletedAt) return { action: 'ignore', reason: 'deleted' };
       return { action: 'react', target: control.target, emoji: control.emoji };
+    case 'poll_vote':
+      // Any participant may vote (group role is checked by decideGroupControl). The vote must fit THIS poll as a whole.
+      if (t.deletedAt) return { action: 'ignore', reason: 'deleted' };
+      if (t.kind !== 'poll') return { action: 'ignore', reason: 'not_poll' };
+      if (!t.poll) return { action: 'ignore', reason: 'bad_poll' };
+      if (!isValidVote(control.choices, t.poll)) return { action: 'ignore', reason: 'invalid_vote' };
+      if (ctx.voteUpdatedAt && ctx.createdAt <= ctx.voteUpdatedAt) return { action: 'ignore', reason: 'stale_vote' };
+      return { action: 'vote', target: control.target, choices: normalizeChoices(control.choices) };
   }
 }
 

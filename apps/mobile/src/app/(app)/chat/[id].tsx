@@ -19,8 +19,9 @@ import { ActionList, type ListAction } from "../../../components/ActionList";
 import { ForwardPicker } from "../../../components/ForwardPicker";
 import { MessageActionSheet, type SheetAction } from "../../../components/MessageActionSheet";
 import { MessageBubble, summarizeReactions } from "../../../components/MessageBubble";
+import { PollComposer } from "../../../components/PollComposer";
 import { canDeleteForEveryone, canEditNow, timerLabel } from "../../../chat/controlRules";
-import type { ConversationRow, MessageRow, ReactionRow } from "../../../db/database";
+import type { ConversationRow, MessageRow, PollVoteRow, ReactionRow } from "../../../db/database";
 import { describeError } from "../../../lib/errorMessages";
 import { formatLastSeen } from "../../../lib/time";
 import {
@@ -78,6 +79,9 @@ export default function ChatScreen() {
   const recordStartRef = useRef<number>(0);
   const myId = useAuthStore((st) => st.user?.id ?? "");
   const [reactionRows, setReactionRows] = useState<ReactionRow[]>([]);
+  const [pollVoteRows, setPollVoteRows] = useState<PollVoteRow[]>([]);
+  const [attachOpen, setAttachOpen] = useState(false);
+  const [pollOpen, setPollOpen] = useState(false);
   const [actionRow, setActionRow] = useState<MessageRow | null>(null);
   const [forwardRow, setForwardRow] = useState<MessageRow | null>(null);
   const [replyTarget, setReplyTarget] = useState<MessageRow | null>(null);
@@ -111,13 +115,15 @@ export default function ChatScreen() {
 
   const reload = useCallback(async () => {
     if (!conversationId) return;
-    const [c, msgs, reacts] = await Promise.all([
+    const [c, msgs, reacts, votes] = await Promise.all([
       localDb.getConversation(conversationId),
       localDb.listMessages(conversationId, PAGE_SIZE),
       localDb.listReactions(conversationId),
+      localDb.listPollVotes(conversationId),
     ]);
     setConv(c);
     setReactionRows(reacts);
+    setPollVoteRows(votes);
     setSubtitle(computeSubtitle(c));
     setMessages((prev) => {
       if (prev.length > PAGE_SIZE && msgs.length === PAGE_SIZE) {
@@ -522,58 +528,102 @@ export default function ChatScreen() {
     );
   };
 
-  const handleAttachmentMenu = () => {
-    if (!conv) return;
-    Alert.alert('Send Encrypted Attachment', 'Choose what to share', [
+  // The "+" menu is an ActionList (an Android Alert shows at most 3 buttons). Groups carry text and polls only for now.
+  const openAttachMenu = () => {
+    if (conv) setAttachOpen(true);
+  };
+  const pollAction: ListAction = {
+    key: 'poll',
+    label: 'Poll',
+    onPress: () => {
+      setAttachOpen(false);
+      setPollOpen(true);
+    },
+  };
+  const directAttachActions: ListAction[] = !conv ? [] : [
       {
-        text: 'Photo or Video',
-        onPress: () => void (async () => {
+        key: 'photo',
+        label: 'Photo or Video',
+        onPress: () => { setAttachOpen(false); void (async () => {
           try {
             const res = await pickImageOrVideo();
             if (res) await chatService.sendMediaFile({ conversationId, peerUserId: conv.peerUserId, peerEmail: conv.peerEmail || undefined, peerName: conv.peerName, localUri: res.uri, mediaKind: res.mediaKind, mime: res.mime, name: res.name });
           } catch (e) { setSendError(describeError(e)); }
-        })(),
+        })(); },
       },
       {
-        text: 'Document / File',
-        onPress: () => void (async () => {
+        key: 'file',
+        label: 'Document / File',
+        onPress: () => { setAttachOpen(false); void (async () => {
           try {
             const doc = await pickDocumentFile();
             if (doc) await chatService.sendMediaFile({ conversationId, peerUserId: conv.peerUserId, peerEmail: conv.peerEmail || undefined, peerName: conv.peerName, localUri: doc.uri, mediaKind: 'file', mime: doc.mime, name: doc.name });
           } catch (e) { setSendError(describeError(e)); }
-        })(),
+        })(); },
       },
       {
-        text: 'Contact',
-        onPress: () => void (async () => {
+        key: 'contact',
+        label: 'Contact',
+        onPress: () => { setAttachOpen(false); void (async () => {
           try {
             const c = await pickFirstContact();
             if (c) await chatService.sendDirectPayload({ conversationId, peerUserId: conv.peerUserId, peerEmail: conv.peerEmail || undefined, peerName: conv.peerName, payload: { v: 1, type: 'contact', ...c } });
           } catch (e) { setSendError(describeError(e)); }
-        })(),
+        })(); },
       },
       {
-        text: 'Current Location',
-        onPress: () => void (async () => {
+        key: 'location',
+        label: 'Current Location',
+        onPress: () => { setAttachOpen(false); void (async () => {
           try {
             const coords = await getCurrentCoords();
             await chatService.sendDirectPayload({ conversationId, peerUserId: conv.peerUserId, peerEmail: conv.peerEmail || undefined, peerName: conv.peerName, payload: { v: 1, type: 'location', ...coords, label: 'Current Location' } });
           } catch (e) { setSendError(describeError(e)); }
-        })(),
+        })(); },
       },
       {
-        text: 'Live Location (15 min)',
-        onPress: () => void (async () => {
+        key: 'live',
+        label: 'Live Location (15 min)',
+        onPress: () => { setAttachOpen(false); void (async () => {
           try {
             const coords = await getCurrentCoords();
             const liveUntil = new Date(Date.now() + 15 * 60_000).toISOString();
             await chatService.sendDirectPayload({ conversationId, peerUserId: conv.peerUserId, peerEmail: conv.peerEmail || undefined, peerName: conv.peerName, payload: { v: 1, type: 'location', ...coords, label: 'Live Location', liveUntil } });
           } catch (e) { setSendError(describeError(e)); }
-        })(),
+        })(); },
       },
-      { text: 'Cancel', style: 'cancel' },
-    ]);
+  ];
+  const attachActions: ListAction[] = isGroupChat ? [pollAction] : [pollAction, ...directAttachActions];
+
+  const sendPollDraft = async (draftPoll: { question: string; options: string[]; multi: boolean }) => {
+    try {
+      await chatService.sendPoll({ conversationId, ...draftPoll });
+      setNearBottom(true);
+    } catch (err) {
+      setSendError(describeError(err));
+    }
   };
+
+  const pollVotesByTarget = useMemo(() => {
+    const grouped = new Map<string, PollVoteRow[]>();
+    for (const v of pollVoteRows) {
+      const list = grouped.get(v.target) ?? [];
+      list.push(v);
+      grouped.set(v.target, list);
+    }
+    return grouped;
+  }, [pollVoteRows]);
+
+  const voteOnPoll = useCallback(
+    async (row: MessageRow, choices: number[]) => {
+      try {
+        await chatService.voteOnPoll(conversationId, row.clientId, choices);
+      } catch (err) {
+        setSendError(describeError(err));
+      }
+    },
+    [conversationId],
+  );
 
   const toggleVoiceRecord = async () => {
     try {
@@ -708,6 +758,8 @@ export default function ChatScreen() {
               }}
               onQuotePress={scrollToQuoted}
               onReactionPress={(emoji) => void toggleReaction(item, emoji)}
+              pollVotes={item.kind === "poll" ? (pollVotesByTarget.get(item.clientId) ?? []) : undefined}
+              onPollVote={item.kind === "poll" ? (choices) => void voteOnPoll(item, choices) : undefined}
             />
             </View>
           );
@@ -803,7 +855,7 @@ export default function ChatScreen() {
         ]}
       >
         <Pressable
-          onPress={handleAttachmentMenu}
+          onPress={openAttachMenu}
           style={[styles.iconBtn, { borderColor: colors.border }]}
         >
           <AppText
@@ -851,6 +903,8 @@ export default function ChatScreen() {
       )}
 
       <ActionList visible={menuOpen} title={peerLabel} actions={menuActions} onClose={() => setMenuOpen(false)} />
+      <ActionList visible={attachOpen} title="Share" actions={attachActions} onClose={() => setAttachOpen(false)} />
+      <PollComposer visible={pollOpen} onClose={() => setPollOpen(false)} onSend={(d) => void sendPollDraft(d)} />
       <ActionList
         visible={reportOpen}
         title={`Report ${peerLabel}`}

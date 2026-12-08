@@ -50,6 +50,15 @@ export interface ReactionRow {
   ts: string;
 }
 
+/** One voter's current choices on one poll (docs/PROTOCOL.md section 23). */
+export interface PollVoteRow {
+  target: string;
+  voterId: string;
+  /** option indexes, sorted, never empty (withdrawn votes are not returned) */
+  choices: number[];
+  ts: string;
+}
+
 export interface StarredRow extends MessageRow {
   peerName: string;
 }
@@ -275,6 +284,13 @@ export class LocalDatabase {
         createdAt TEXT NOT NULL
       );
       CREATE INDEX IF NOT EXISTS idx_pending_target ON pending_controls(target);
+      CREATE TABLE IF NOT EXISTS poll_votes (
+        target TEXT NOT NULL,
+        voterId TEXT NOT NULL,
+        choices TEXT NOT NULL,
+        ts TEXT NOT NULL,
+        PRIMARY KEY (target, voterId)
+      );
       CREATE TABLE IF NOT EXISTS control_outbox (
         clientId TEXT PRIMARY KEY NOT NULL,
         conversationId TEXT NOT NULL,
@@ -541,6 +557,62 @@ export class LocalDatabase {
     return true;
   }
 
+  /**
+   * Votes of every visible poll in a chat. A withdrawn vote (`[]`, kept as a marker) is not returned.
+   * Rows of hidden / deleted polls are already gone (see applyDelete / hideMessage).
+   */
+  async listPollVotes(conversationId: string): Promise<PollVoteRow[]> {
+    const db = await this.open();
+    const rows = await db.getAllAsync<{ target: string; voterId: string; choices: string; ts: string }>(
+      `SELECT v.target, v.voterId, v.choices, v.ts FROM poll_votes v
+       JOIN messages m ON m.clientId = v.target
+       WHERE m.conversationId = ? AND m.hidden = 0 AND m.kind = 'poll'
+       ORDER BY v.ts ASC`,
+      [conversationId],
+    );
+    const out: PollVoteRow[] = [];
+    for (const r of rows) {
+      let choices: number[] = [];
+      try {
+        const parsed: unknown = JSON.parse(r.choices);
+        if (Array.isArray(parsed)) choices = parsed.filter((c): c is number => Number.isInteger(c));
+      } catch {
+        choices = [];
+      }
+      if (choices.length > 0) out.push({ target: r.target, voterId: r.voterId, choices, ts: r.ts });
+    }
+    return out;
+  }
+
+  /** The stored vote timestamp of one voter on one poll (for last-writer-wins), or null. */
+  async getPollVoteTs(target: string, voterId: string): Promise<string | null> {
+    const db = await this.open();
+    const row = await db.getFirstAsync<{ ts: string }>('SELECT ts FROM poll_votes WHERE target = ? AND voterId = ?', [
+      target,
+      voterId,
+    ]);
+    return row?.ts ?? null;
+  }
+
+  /**
+   * Last-writer-wins per (poll, voter). `choices: []` withdraws the vote and is stored as a marker, so a late older
+   * vote cannot resurrect it. Choices are stored sorted and de-duplicated. Returns true when something changed.
+   * The caller (controlRules) has already checked that the vote fits the poll.
+   */
+  async setPollVote(target: string, voterId: string, choices: readonly number[], ts: string): Promise<boolean> {
+    const db = await this.open();
+    const existing = await this.getPollVoteTs(target, voterId);
+    if (existing && ts <= existing) return false;
+    const normalized = [...new Set(choices)].sort((a, b) => a - b);
+    await db.runAsync('INSERT OR REPLACE INTO poll_votes (target, voterId, choices, ts) VALUES (?, ?, ?, ?)', [
+      target,
+      voterId,
+      JSON.stringify(normalized),
+      ts,
+    ]);
+    return true;
+  }
+
   /** Replaces the text of a text message. Returns false when the row is not an editable text message. */
   async applyEdit(clientId: string, newText: string, ts: string): Promise<boolean> {
     const db = await this.open();
@@ -570,6 +642,7 @@ export class LocalDatabase {
       [DELETED_TEXT, ts, clientId],
     );
     await db.runAsync('DELETE FROM reactions WHERE target = ?', [clientId]);
+    await db.runAsync('DELETE FROM poll_votes WHERE target = ?', [clientId]);
   }
 
   /**
@@ -583,6 +656,7 @@ export class LocalDatabase {
       [clientId],
     );
     await db.runAsync('DELETE FROM reactions WHERE target = ?', [clientId]);
+    await db.runAsync('DELETE FROM poll_votes WHERE target = ?', [clientId]);
   }
 
   async setStarred(clientId: string, starred: boolean): Promise<void> {

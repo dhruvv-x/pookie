@@ -54,7 +54,7 @@ inside `P`.
 The server stores only a coarse class: `text`, `media`, `control`. Everything
 else (image vs voice vs poll vs location, reactions, edits, deletes) is inside
 the ciphertext. `control` is used for edits, deletes, reactions, disappearing-timer changes and
-key messages so that they are indistinguishable from each other. Section 18 defines the Phase 7 payloads and section 19 the group key messages (`skd`, `groupinfo`), which are also `control`.
+key messages so that they are indistinguishable from each other. Section 18 defines the Phase 7 payloads and section 19 the group key messages (`skd`, `groupinfo`), which are also `control`. Section 23 adds `poll` (class `text`) and `poll_vote` (class `control`).
 
 ## 5. Groups (sender keys)
 
@@ -674,3 +674,59 @@ Settings > Log out). History on this device is lost; the account and other devic
 5. Prekey hardening (section 13.1) is NOT part of Phase 10c: it changes the message protocol and is not specified yet.
 
 **What the server learns.** Nothing.
+
+## 23. Polls (Phase 11a)
+
+Polls are end-to-end encrypted like every other message. The server cannot tell a poll or a vote from any other
+message: a poll travels as class `text`, a vote as class `control` (section 4). No new message class, no new server
+endpoint, no server field. The unused `Poll` stub model on the server (Phase 1) is NOT used and stays empty.
+
+**Payloads** (`packages/shared/src/payload.ts`, `PROTOCOL_VERSION` stays `1`, additive).
+
+| `type` | Wire class | Fields |
+|---|---|---|
+| `poll` | `text` | `question` (1-200 chars), `options` (2-12 strings, 1-100 chars each, after trimming), `multi` (boolean, "allow several answers"), plus the usual content extras (`replyTo`, `forwarded`, `ttl`) |
+| `poll_vote` | `control` | `target` (the poll's `ref`, section 18), `choices` (array of option indexes, 0-11, no duplicates, 0-12 items) |
+
+A poll is addressed by its `clientId` exactly like any message (section 18). Options are identified by their index in
+`options`; a poll is immutable (it is never edited, section 18.2 `edit` only applies to `text` messages), so an index
+means the same thing on every device for the life of the poll. `choices: []` withdraws the sender's vote.
+
+**Who may vote, and what a vote must satisfy (enforced by the receiver, `apps/mobile/src/chat/controlRules.ts`).**
+The voter is the `sender` the server stamped on the inbox entry, never a payload field.
+- the target must be stored, belong to the control's own conversation, have `kind = 'poll'` and not be deleted;
+- 1:1: both people may vote, including the creator. Group: any current member (`decideGroupControl`);
+- every index must be `< options.length`, with no duplicate; a poll with `multi = false` accepts at most one index;
+- a vote that breaks any rule is ignored (never partly applied).
+
+**Ordering and idempotency.** One vote per `(poll, voter)`, last-writer-wins by the server `createdAt` of the control
+(same rule as reactions, section 18.2): a vote applies only if newer than the stored vote of that voter, and a
+withdrawal is stored as an empty vote (so a late older vote cannot resurrect it). Re-delivery is a no-op. A vote that
+arrives before its poll is parked in `pending_controls` and applied when the poll is stored (section 18.2). A user with
+several devices has one vote (the voter is the user).
+
+**Sending.** The voter applies the vote locally first, then queues a `poll_vote` in the `control_outbox`. Direct chats
+send it to the peer's devices and the sender's other devices (section 3). **Groups:** the same queue sends it as a
+group `control` message with `message:sendGroup` (section 19). Phase 11a also routes the existing Phase 7 controls
+(reaction, edit, delete, timer) of a group through that path; before this phase the control outbox only knew the
+1:1 path. A queued vote is dropped after 8 failed attempts or 7 days (section 18.2).
+
+**Local storage.** Table `poll_votes (target, voterId, choices, ts, PRIMARY KEY (target, voterId))` in the SQLCipher
+database. Results are computed on the device from this table. A poll that is deleted for everyone, deleted for me or
+expired deletes its votes (as it does reactions, section 18.3 and 18.4). Polls and their options are not indexed by
+local search (section 20 only indexes `text` rows).
+
+**Results are visible to every member.** Votes are not anonymous at the protocol level: every member's device receives
+each voter's choices (a vote is a message from that user), and a modified app could show who voted for what. The
+Phase 11a screen shows only the number of votes per option, the total of voters and my own choice. A vote reveals the
+voter's choice to the chat, never to the server.
+
+**Forwarding.** A forwarded poll is a new, empty poll (`forwarded: true`) in the target chat; votes are not copied.
+
+**Authorization limits (honest).** Receivers cannot verify that a vote came from a real participant beyond what the
+server and the group role check give them. A group member with a modified app can send votes for options that exist;
+one vote per user still holds because the voter id is server-stamped. There is no poll closing or deadline in this phase
+(the receivers cannot trust the sender's clock, section 18.2).
+
+**What the server learns.** Nothing new: that a `text` message and later `control` messages exist (section 12). It cannot
+tell a poll or a vote from any other `text` or `control` message.

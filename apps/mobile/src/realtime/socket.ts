@@ -40,6 +40,7 @@ import {
   timerLabel,
   type ControlTarget,
 } from '../chat/controlRules';
+import { isValidVote, normalizeChoices, pollInfoOf } from '../chat/poll';
 import type { ConversationRow, LocalDatabase, MessageRow } from '../db/database';
 import { config } from '../lib/config';
 import {
@@ -69,6 +70,19 @@ export interface PrivacySettings {
 /** A control message that could not be delivered after this many tries is dropped (the local change stays). */
 const MAX_CONTROL_ATTEMPTS = 8;
 const PURGE_INTERVAL_MS = 30_000;
+
+/** What a control payload may point at: the stored row, hidden rows count as "not there". Polls carry their shape. */
+function toControlTarget(row: MessageRow | null): ControlTarget | null {
+  if (!row || row.hidden) return null;
+  return {
+    conversationId: row.conversationId,
+    senderId: row.senderId,
+    kind: row.kind ?? 'text',
+    deletedAt: row.deletedAt ?? null,
+    editedAt: row.editedAt ?? null,
+    ...(row.kind === 'poll' ? { poll: pollInfoOf(row.payloadJson) } : {}),
+  };
+}
 
 function peerOfConversation(conversationId: string, myId: string): string {
   return conversationId.split(':').find((id) => id !== myId) ?? '';
@@ -358,6 +372,13 @@ export class ChatService {
         }
         try {
           const parsed = payloadSchema.parse(JSON.parse(c.payloadJson));
+          if (c.conversationId.startsWith('g:')) {
+            // Group controls (votes, reactions, edits, deletes, timers) go through the group channel (PROTOCOL.md 23).
+            await this.sendGroupPayload(c.conversationId.slice(2), parsed);
+            if (!this.socket?.connected) throw new Error('Offline: control kept in the outbox');
+            await this.db.removeControl(c.clientId);
+            continue;
+          }
           await this.transmitDirectPayload({
             clientId: c.clientId,
             peerUserId: conv.peerUserId,
@@ -1056,17 +1077,9 @@ senderId: m.sender,
 senderRole,
 conversationId: m.conversationId,
 createdAt: m.createdAt,
-target:
-targetRow && !targetRow.hidden
-? {
-conversationId: targetRow.conversationId,
-senderId: targetRow.senderId,
-kind: targetRow.kind ?? 'text',
-deletedAt: targetRow.deletedAt ?? null,
-editedAt: targetRow.editedAt ?? null,
-}
-: null,
+target: toControlTarget(targetRow),
 timerUpdatedAt: conv?.timerUpdatedAt ?? null,
+voteUpdatedAt: payload.type === 'poll_vote' ? await this.db.getPollVoteTs(payload.target, m.sender) : null,
 });
 if (decision.action !== 'ignore') {
 await this.applyControl(m, payload, isMine, myId, previewsToRefresh);
@@ -1129,16 +1142,7 @@ appActive: AppState.currentState === 'active',
   ): Promise<void> {
     const conv = await this.db.getConversation(m.conversationId);
     const targetRow = control.type === 'timer' ? null : await this.db.getMessage(control.target);
-    const target: ControlTarget | null =
-      targetRow && !targetRow.hidden
-        ? {
-            conversationId: targetRow.conversationId,
-            senderId: targetRow.senderId,
-            kind: targetRow.kind ?? 'text',
-            deletedAt: targetRow.deletedAt ?? null,
-            editedAt: targetRow.editedAt ?? null,
-          }
-        : null;
+    const target = toControlTarget(targetRow);
 
     // A message this user removed locally must not make later controls wait forever.
     if (targetRow?.hidden) return;
@@ -1149,6 +1153,7 @@ appActive: AppState.currentState === 'active',
       createdAt: m.createdAt,
       target,
       timerUpdatedAt: conv?.timerUpdatedAt ?? null,
+      voteUpdatedAt: control.type === 'poll_vote' ? await this.db.getPollVoteTs(control.target, m.sender) : null,
     });
 
     switch (decision.action) {
@@ -1164,6 +1169,9 @@ appActive: AppState.currentState === 'active',
       }
       case 'react':
         await this.db.setReaction(decision.target, m.sender, decision.emoji, m.createdAt);
+        break;
+      case 'vote':
+        await this.db.setPollVote(decision.target, m.sender, decision.choices, m.createdAt);
         break;
       case 'timer': {
         if (!conv) {
@@ -1315,6 +1323,58 @@ appActive: AppState.currentState === 'active',
     await this.db.insertSystemMessage(conversationId, `You ${what}`, ts, `sys-${uuidV4FromBytes(sodium.randombytes_buf(16))}`);
     this.notify();
     await this.queueControl(conversationId, { v: 1, type: 'timer', seconds });
+  }
+
+  // ------------------------------------------------------------------ polls (Phase 11a)
+
+  /** Sends a new poll to a direct chat or a group (`conversationId` starts with `g:`). */
+  async sendPoll(params: {
+    conversationId: string;
+    question: string;
+    options: string[];
+    multi: boolean;
+  }): Promise<void> {
+    const conv = await this.db.getConversation(params.conversationId);
+    if (!conv) throw new Error('Chat not found');
+    const parsed = payloadSchema.safeParse({
+      v: 1,
+      type: 'poll',
+      question: params.question,
+      options: params.options,
+      multi: params.multi,
+      ...(conv.disappearSeconds > 0 ? { ttl: conv.disappearSeconds } : {}),
+    });
+    if (!parsed.success || parsed.data.type !== 'poll') throw new Error('Invalid poll');
+    if (params.conversationId.startsWith('g:')) {
+      await this.sendGroupPayload(params.conversationId.slice(2), parsed.data);
+      return;
+    }
+    await this.sendDirectPayload({
+      conversationId: params.conversationId,
+      peerUserId: conv.peerUserId,
+      peerEmail: conv.peerEmail || undefined,
+      peerName: conv.peerName,
+      payload: parsed.data,
+    });
+  }
+
+  /** `choices: []` withdraws my vote. Applied locally first, then queued like a reaction (works offline). */
+  async voteOnPoll(conversationId: string, pollClientId: string, choices: number[]): Promise<void> {
+    const stored = await this.session.get();
+    const row = await this.db.getMessage(pollClientId);
+    if (!stored || !row || row.hidden || row.deletedAt || row.kind !== 'poll' || row.conversationId !== conversationId) {
+      throw new Error('This poll is no longer available');
+    }
+    const info = pollInfoOf(row.payloadJson);
+    const normalized = normalizeChoices(choices);
+    if (!info || !isValidVote(normalized, info)) throw new Error('Invalid vote');
+    // Never go back in time against my own earlier vote (the device clock can be off).
+    const existing = await this.db.getPollVoteTs(pollClientId, stored.user.id);
+    const now = Date.now();
+    const ts = new Date(existing && Date.parse(existing) >= now ? Date.parse(existing) + 1 : now).toISOString();
+    await this.db.setPollVote(pollClientId, stored.user.id, normalized, ts);
+    this.notify();
+    await this.queueControl(conversationId, { v: 1, type: 'poll_vote', target: pollClientId, choices: normalized });
   }
 
   /** Re-send a message to another chat. The origin is not disclosed; media is re-encrypted for the new peer. */

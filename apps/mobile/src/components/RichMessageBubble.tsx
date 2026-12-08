@@ -4,6 +4,8 @@ import { useAudioPlayer } from 'expo-audio';
 import { useVideoPlayer, VideoView } from 'expo-video';
 import { payloadSchema, type PlaintextPayload } from '@pookie/shared';
 import { AppText } from './AppText';
+import { PollBubble } from './PollBubble';
+import type { PollVoteRow } from '../db/database';
 import { chatService } from '../services';
 import { useTheme } from '../theme/useTheme';
 
@@ -11,6 +13,10 @@ interface Props {
   payloadJson?: string | null;
   fallbackText: string;
   isMine: boolean;
+  /** polls only */
+  myId?: string;
+  pollVotes?: PollVoteRow[];
+  onPollVote?: (choices: number[]) => void;
 }
 
 function AudioAttachment({ uri, durationMs, isMine }: { uri: string; durationMs?: number; isMine: boolean }) {
@@ -47,7 +53,7 @@ function VideoAttachment({ uri }: { uri: string }) {
   return <VideoView style={styles.videoBox} player={player} nativeControls />;
 }
 
-export function RichMessageBubble({ payloadJson, fallbackText, isMine }: Props) {
+export function RichMessageBubble({ payloadJson, fallbackText, isMine, myId = '', pollVotes, onPollVote }: Props) {
   const { colors } = useTheme();
   const [localUri, setLocalUri] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
@@ -89,6 +95,10 @@ export function RichMessageBubble({ payloadJson, fallbackText, isMine }: Props) 
 
   if (!payload || payload.type === 'text') {
     return <AppText style={{ color: fg }}>{payload?.type === 'text' ? payload.text : fallbackText}</AppText>;
+  }
+
+  if (payload.type === 'poll') {
+    return <PollBubble poll={payload} votes={pollVotes ?? []} myId={myId} isMine={isMine} onVote={onPollVote} />;
   }
 
   if (payload.type === 'contact') {

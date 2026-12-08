@@ -56,6 +56,11 @@ export const LIMITS = {
   maxReplyPreviewChars: 140,
   /** the UI only offers "Edit" for this long after sending (receivers do not enforce it) */
   editWindowSeconds: 15 * 60,
+  /** polls (docs/PROTOCOL.md section 23) */
+  maxPollQuestionChars: 200,
+  maxPollOptionChars: 100,
+  minPollOptions: 2,
+  maxPollOptions: 12,
 } as const;
 
 /** Timers offered in the app (Phase 7). The wire also accepts 90 days. */
@@ -66,7 +71,7 @@ export const DISAPPEARING_UI_PRESETS = [
 ] as const;
 
 /** Payload types that travel as `class: "control"` (never shown as chat bubbles). */
-export const CONTROL_TYPES = ['edit', 'delete', 'reaction', 'timer'] as const;
+export const CONTROL_TYPES = ['edit', 'delete', 'reaction', 'timer', 'poll_vote'] as const;
 export type ControlType = (typeof CONTROL_TYPES)[number];
 
 export const KEY_SIZES = {

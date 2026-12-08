@@ -1,7 +1,7 @@
 import { memo, useMemo } from 'react';
 import { Pressable, StyleSheet, View } from 'react-native';
-import { payloadSchema, type ReplyRef } from '@pookie/shared';
-import type { MessageRow, ReactionRow } from '../db/database';
+import { isControlPayload, payloadSchema, type ReplyRef } from '@pookie/shared';
+import type { MessageRow, PollVoteRow, ReactionRow } from '../db/database';
 import { useTheme } from '../theme/useTheme';
 import { AppText } from './AppText';
 import { RichMessageBubble } from './RichMessageBubble';
@@ -35,10 +35,13 @@ interface Props {
   onLongPress: () => void;
   onQuotePress: (ref: string) => void;
   onReactionPress: (emoji: string) => void;
+  /** polls only */
+  pollVotes?: PollVoteRow[];
+  onPollVote?: (choices: number[]) => void;
 }
 
 /** Everything around one message: quote, "Forwarded", edited / star / timer marks, ticks and reaction chips. */
-function MessageBubbleImpl({ row, mine, myId, peerName, tick, reactions, onPress, onLongPress, onQuotePress, onReactionPress }: Props) {
+function MessageBubbleImpl({ row, mine, myId, peerName, tick, reactions, onPress, onLongPress, onQuotePress, onReactionPress, pollVotes, onPollVote }: Props) {
   const { colors } = useTheme();
   const fg = mine ? colors.onAccent : colors.text;
 
@@ -46,7 +49,7 @@ function MessageBubbleImpl({ row, mine, myId, peerName, tick, reactions, onPress
     if (!row.payloadJson) return { replyTo: undefined as ReplyRef | undefined, forwarded: false };
     try {
       const parsed = payloadSchema.safeParse(JSON.parse(row.payloadJson));
-      if (parsed.success && parsed.data.type !== 'edit' && parsed.data.type !== 'delete' && parsed.data.type !== 'reaction' && parsed.data.type !== 'timer') {
+      if (parsed.success && !isControlPayload(parsed.data)) {
         return { replyTo: parsed.data.replyTo, forwarded: parsed.data.forwarded === true };
       }
     } catch {
@@ -103,7 +106,7 @@ function MessageBubbleImpl({ row, mine, myId, peerName, tick, reactions, onPress
         {deleted ? (
           <AppText style={{ color: fg, fontStyle: 'italic', opacity: 0.75 }}>{'\u{1F6AB}'} This message was deleted</AppText>
         ) : (
-          <RichMessageBubble payloadJson={row.payloadJson} fallbackText={row.text} isMine={mine} />
+          <RichMessageBubble payloadJson={row.payloadJson} fallbackText={row.text} isMine={mine} myId={myId} pollVotes={pollVotes} onPollVote={onPollVote} />
         )}
 
         <View style={styles.meta}>
