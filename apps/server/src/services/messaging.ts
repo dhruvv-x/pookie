@@ -4,6 +4,7 @@ import {
   ackDeliveredSchema,
   directConversationId,
   groupConversationId,
+  isPrekeyAccepted,
   sendGroupMessageSchema,
   markReadSchema,
   sendDirectMessageSchema,
@@ -82,6 +83,17 @@ export async function sendDirect(deps: MessagingDeps, ctx: AuthContext, raw: unk
   }
   for (const id of [...toRecipient, ...toOwn]) {
     if (!seen.has(id)) throw new AppError(409, 'A device has no envelope', 'device_set_changed');
+  }
+
+  // Phase 13 (docs/PROTOCOL.md section 26.4): an envelope that names a prekey must name one the device still accepts.
+  const byUuid = new Map([...recipientDevices, ...senderDevices].map((d) => [d.deviceId, d] as const));
+  const nowForPrekeys = clock(deps);
+  for (const e of msg.envelopes) {
+    if (e.prekeyId === undefined) continue;
+    const target = byUuid.get(e.deviceId);
+    if (!target || !isPrekeyAccepted(target, e.prekeyId, nowForPrekeys)) {
+      throw new AppError(409, 'Prekey is no longer accepted', 'prekey_stale');
+    }
   }
 
   // Blocked: the sender must not be able to tell, so it looks like a normal send.

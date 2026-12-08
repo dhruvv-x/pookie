@@ -11,6 +11,8 @@ import { DELIVERY_STATUSES, MESSAGE_CLASSES, MESSAGE_KINDS } from '@pookie/share
 const envelopeSchema = new Schema(
   {
     deviceId: { type: String, required: true },
+    /** set: encrypted to the device's signed prekey with this id (section 26) */
+    prekeyId: { type: Number },
     ephemeralPublicKey: { type: String, required: true },
     nonce: { type: String, required: true },
     ciphertext: { type: String, required: true },

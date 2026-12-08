@@ -45,6 +45,9 @@ otherwise `409 device_set_changed` and the client refetches the device list,
 re-encrypts and retries with the same `clientId`), and splits envelopes into two
 inbox entries (see 6). The sending device never gets an envelope for itself.
 
+**Phase 13:** an envelope may carry a `prekeyId`; then step 2 uses the device's rotating signed prekey instead of its
+identity key (section 26). Without `prekeyId` the steps above apply unchanged.
+
 Plaintext `P` is a versioned, typed payload (text / image / voice / poll /
 location / reaction / edit / delete / receipts ...). The real type exists only
 inside `P`.
@@ -223,6 +226,7 @@ numbers. Verification covers the keys at the time of the comparison.
 | Message size, class (`text`/`media`/`control`) | padding is NOT implemented |
 | Group membership and roles, group epoch | needed for fan-out. Group name, description and avatar are NOT visible (section 19) |
 | Device list, platform, push token (`Device.fcmToken`), last seen | |
+| Public signed prekey of each device, its id and the time it was rotated (Phase 13) | public keys only, section 26 |
 | Which user's device list a client fetches | `GET /api/users/:id/devices` returns public keys only; same exposure as sending a message |
 | When a device is woken by a push (timing only) | also visible to Expo / Google (FCM) / Apple (APNs), who see the token and the constant payload, never content |
 | Email address, display name, about | email is the account identifier and the contact-discovery key (exact match only) |
@@ -243,8 +247,8 @@ edits, deletes, replies/quotes, forwards, stars, file names, mime types, caption
 1. **No full forward secrecy.** A fresh sender ephemeral key protects against
    compromise of the SENDER'S key only. Because the recipient's identity key is
    long-term, anyone who later steals a recipient device's private key can
-   decrypt stored past ciphertext addressed to it. Upgrade path: signed
-   prekeys that rotate plus one-time prekeys (X3DH-like), then Double Ratchet.
+   decrypt stored past ciphertext addressed to it. Phase 13 (section 26) adds
+   rotating signed prekeys, which closes most of this gap. Still open: one-time prekeys and Double Ratchet.
 2. **No post-compromise security** (no ratchet).
 3. **Key transparency is absent:** a malicious server could serve a wrong
    public key. Mitigation: safety numbers / QR verification and key-change warnings.
@@ -915,3 +919,88 @@ which sticker was used, or anything about the library. Saved items, Recents and 
 GIF search through a provider (part 3b, optional, off by default), sticker packs shared between users, creating animated
 WebP stickers, editing a sticker. Whether the platform image view animates every GIF is not part of the protocol; it is
 checked on a real device.
+
+## 26. Rotating signed prekeys (Phase 13)
+
+**Goal.** Section 13.1 says a stolen recipient device key can decrypt old ciphertext that someone recorded, because the
+recipient identity key never changes. Phase 13 encrypts to a SHORT-LIVED key instead, and the device deletes the private
+half after a while. Ciphertext recorded before that moment can no longer be opened, even with the device in hand.
+
+**What it is NOT.** No session state, no one-time prekeys, no Double Ratchet. Each message is still encrypted on its own
+(section 3), only the recipient key it targets changes. So there is no post-compromise security, and messages that are
+still readable on the phone stay readable (they are stored locally, section 13.6).
+
+### 26.1 Signed prekey (SPK)
+
+Per device, an X25519 key pair plus a number `id` (integer, starts at 1, grows by at least 1 with each rotation).
+`signature` = Ed25519, made with the device signing key (section 2), over `spkSignedBytes(id, publicKey)`:
+
+    utf8("pookie-v1-spk") || 0x00 || uint32 big-endian(id) || publicKey (32 bytes)
+
+The private half lives with the other device secrets (section 2). The server and every sender verify `signature` against
+the device `signingKey`, so only the owner of the device can publish a prekey for it.
+
+### 26.2 Server
+
+`Device.signedPrekey = { id, publicKey, signature, createdAt }` (current) and `Device.retiredPrekeys = [{ id, retiredAt }]`.
+- **Upload with registration:** `registerDeviceSchema` takes an optional `signedPrekey { id, publicKey, signature }`. A
+  device that logs in again (same device uuid) replaces it and clears `retiredPrekeys`.
+- **Rotate:** `PUT /api/devices/me/prekey` (authenticated, THIS device from the JWT) with `{ id, publicKey, signature }`.
+  `400 invalid_prekey` for a bad signature, `409 prekey_id_reused` when `id` is not greater than the current id.
+  The previous prekey moves to `retiredPrekeys` with `retiredAt = now`. Answer `200 { signedPrekey, retiredAt }`
+  (`retiredAt` is null for the first prekey). Entries older than `retiredAt + 24 h` are dropped.
+- **Public lists:** contact lookup, `GET /api/users/:id/devices` and the group device list (section 19) add
+  `signedPrekey { id, publicKey, signature }` (current only) to each device that has one.
+
+### 26.3 Envelope with a prekey ("v2")
+
+An envelope may carry `prekeyId`. The sender checks the device signatures (identity key and prekey), then:
+
+1. `(eph_sk, eph_pk)` fresh X25519 key pair per message per device.
+2. `shared = X25519(eph_sk, spk_public)`
+3. `key = HKDF-SHA256(ikm = shared, salt = eph_pk || spk_public, info = "pookie-v2-msg", len = 32)`
+4. `ad = senderDeviceId || recipientDeviceId || clientId || 0x00 || "spk" || decimal(prekeyId)`
+5. nonce and XChaCha20-Poly1305 as in section 3.
+
+An envelope WITHOUT `prekeyId` is the section 3 envelope to the identity key. Servers and clients accept both.
+The sender never mixes the two: an envelope is either one or the other.
+
+### 26.4 Server check on send
+
+`sendDirect` (section 6, also for a released scheduled message): for an envelope with `prekeyId` the server requires that
+the id is the device's current prekey id, or a retired id whose `retiredAt + 24 h` has not passed. Otherwise
+`409 prekey_stale`: the client fetches the device list again, re-encrypts and retries with the same `clientId`, exactly
+like `device_set_changed`. The server cannot see whether the device still holds the private key; the 24 h window only
+bounds how long a sender with an old device list can keep using a retired prekey.
+
+### 26.5 Receiver
+
+- Finds the private key by `prekeyId` among its current and retired prekeys. Unknown id: the usual "cannot decrypt"
+  placeholder (a message that arrives after the key was deleted).
+- **Rotation:** when the current prekey is 7 days old, checked at app start and after every connect, the device
+  creates `id + 1`, uploads it (26.2) and keeps the old private key as retired.
+- **Deleting a retired private key:** only when BOTH hold: (a) more than `24 h + 1 h` have passed since the retirement
+  (the server accepts no new message for it after 24 h, the extra hour covers clock differences) and (b) an inbox sync
+  that STARTED after (a) has finished with `hasMore = false`, so every message encrypted to it was fetched and
+  decrypted. A device that stays offline keeps the key until it has synced. Deleting is final and local.
+- Logout or "wipe" removes all prekey private keys.
+
+### 26.6 Which messages use it
+
+- 1:1 messages and every `control` message that travels in 1:1 envelopes (including the sender-key distribution of
+  section 19): v2 whenever the target device lists a prekey.
+- **Scheduled 1:1 messages stay v1** (identity key). The release can be 30 days away (section 24), much later than the
+  24 h window, so a prekey could be retired and refused by then. Group messages use sender keys (section 5), unaffected.
+- **Downgrade protection.** The sender remembers per device uuid that it has seen a prekey. If the server later lists that
+  device WITHOUT one, the app does not send (except scheduled messages) and shows an error instead of silently using
+  the identity key. A device that never had a prekey (old app) keeps getting v1.
+
+### 26.7 Compatibility and limits
+
+- Additive: old apps ignore `signedPrekey`, keep sending v1 (the server accepts it), and cannot read v2 envelopes (only
+  a new app sends them, and only to a device that listed a prekey, which only a new app uploads). `PROTOCOL_VERSION` stays 1.
+- Forward secrecy holds for a message once its prekey is deleted: about 7 days (rotation) + 1 day (window) + the time the
+  device needs to sync. Until then a stolen device key opens recorded ciphertext. Scheduled 1:1 messages keep the old
+  weakness (identity key).
+- One-time prekeys are NOT used: every message goes to every device, so they would run out. Double Ratchet is a later step.
+- The server learns the prekey id and the rotation times (public data only, section 12).

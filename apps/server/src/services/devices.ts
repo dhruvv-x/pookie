@@ -1,8 +1,8 @@
-import { LIMITS } from '@pookie/shared';
-import type { LookupDevice, RegisterDevice } from '@pookie/shared';
+import { LIMITS, PREKEY, rotatePrekeySchema } from '@pookie/shared';
+import type { LookupDevice, RegisterDevice, SignedPrekey } from '@pookie/shared';
 import { AppError } from '../utils/errors';
 import type { DeviceFields, DeviceRecord, DeviceStore, RefreshStore, UserStore } from '../stores/types';
-import { verifyDeviceKeySignature } from './deviceKeys';
+import { verifyDeviceKeySignature, verifyPrekeySignature } from './deviceKeys';
 
 export interface DeviceDeps {
   devices: DeviceStore;
@@ -18,6 +18,18 @@ export async function assertValidDeviceKeys(
   if (!ok) throw new AppError(400, 'Invalid device keys', 'invalid_device_keys');
 }
 
+/** The prekey must be vouched for by the device's own signing key (docs/PROTOCOL.md section 26.1). */
+async function assertValidPrekey(signingKey: string, prekey: SignedPrekey): Promise<void> {
+  if (!(await verifyPrekeySignature(signingKey, prekey))) throw new AppError(400, 'Invalid prekey', 'invalid_prekey');
+}
+
+/** Public prekey part of a device record, as listed to other users (current prekey only). */
+export function publicPrekeyOf(d: Pick<DeviceRecord, 'signedPrekey'>): { signedPrekey: SignedPrekey } | Record<string, never> {
+  return d.signedPrekey
+    ? { signedPrekey: { id: d.signedPrekey.id, publicKey: d.signedPrekey.publicKey, signature: d.signedPrekey.signature } }
+    : {};
+}
+
 function fieldsOf(d: RegisterDevice): DeviceFields {
   const fields: DeviceFields = {
     name: d.name,
@@ -27,6 +39,7 @@ function fieldsOf(d: RegisterDevice): DeviceFields {
     identityKeySignature: d.identityKeySignature,
   };
   if (d.fcmToken) fields.fcmToken = d.fcmToken;
+  if (d.signedPrekey) fields.signedPrekey = d.signedPrekey;
   return fields;
 }
 
@@ -38,6 +51,7 @@ function fieldsOf(d: RegisterDevice): DeviceFields {
  */
 export async function attachDevice(deps: DeviceDeps, userId: string, input: RegisterDevice): Promise<DeviceRecord> {
   await assertValidDeviceKeys(input);
+  if (input.signedPrekey) await assertValidPrekey(input.signingKey, input.signedPrekey);
   const now = deps.now ? deps.now() : new Date();
   const existing = await deps.devices.findByDeviceUuid(input.deviceId);
 
@@ -82,5 +96,30 @@ export async function listPublicDevices(
     identityKey: d.identityKey,
     signingKey: d.signingKey,
     identityKeySignature: d.identityKeySignature,
+    ...publicPrekeyOf(d),
   }));
+}
+
+/**
+ * `PUT /api/devices/me/prekey` (docs/PROTOCOL.md section 26.2): THIS device publishes a new signed prekey.
+ * Checks the signature with the device's own signing key; the previous prekey is retired, not deleted.
+ */
+export async function rotateSignedPrekey(
+  deps: { devices: DeviceStore; now?: () => Date },
+  deviceDbId: string,
+  raw: unknown,
+): Promise<{ signedPrekey: SignedPrekey; retiredAt: string | null }> {
+  const parsed = rotatePrekeySchema.safeParse(raw);
+  if (!parsed.success) throw new AppError(400, 'Invalid prekey', 'invalid_prekey');
+  const prekey = parsed.data;
+  const device = await deps.devices.findActiveById(deviceDbId);
+  if (!device) throw new AppError(401, 'Session ended', 'session_revoked');
+  await assertValidPrekey(device.signingKey, prekey);
+  const now = deps.now ? deps.now() : new Date();
+  const res = await deps.devices.rotatePrekey(deviceDbId, prekey, now, PREKEY.acceptRetiredSeconds);
+  if (!res.ok) {
+    if (res.reason === 'missing') throw new AppError(401, 'Session ended', 'session_revoked');
+    throw new AppError(409, 'Prekey id must be higher than the current one', 'prekey_id_reused');
+  }
+  return { signedPrekey: prekey, retiredAt: res.retiredAt ? res.retiredAt.toISOString() : null };
 }

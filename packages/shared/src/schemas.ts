@@ -5,6 +5,7 @@ import {
   LIMITS,
   MESSAGE_CLASSES,
   PLATFORMS,
+  PREKEY,
 } from './constants';
 
 /** Length of a base64 (with padding) string encoding `bytes` raw bytes. */
@@ -27,9 +28,23 @@ export const nonceSchema = fixedB64(KEY_SIZES.xchachaNonce);
 
 export const ciphertextSchema = base64Schema.max(LIMITS.maxCiphertextB64);
 
+/** Rotating signed prekey of a device, public part (docs/PROTOCOL.md section 26). */
+export const signedPrekeySchema = z.object({
+  id: z.number().int().min(1).max(PREKEY.maxId),
+  publicKey: x25519PublicKeySchema,
+  /** Ed25519 signature (by the device signingKey) over `spkSignedBytes(id, publicKey)` */
+  signature: ed25519SignatureSchema,
+});
+export type SignedPrekey = z.infer<typeof signedPrekeySchema>;
+
+/** `PUT /api/devices/me/prekey` */
+export const rotatePrekeySchema = signedPrekeySchema;
+
 /** One copy of a message, encrypted to exactly one recipient device. */
 export const envelopeSchema = z.object({
   deviceId: uuidSchema,
+  /** set: encrypted to the device's signed prekey with this id (section 26); absent: to its identity key (section 3) */
+  prekeyId: z.number().int().min(1).max(PREKEY.maxId).optional(),
   ephemeralPublicKey: x25519PublicKeySchema,
   nonce: nonceSchema,
   ciphertext: ciphertextSchema,
@@ -95,6 +110,8 @@ export const registerDeviceSchema = z.object({
   signingKey: ed25519PublicKeySchema,
   /** Ed25519 signature (by signingKey) over the identityKey bytes */
   identityKeySignature: ed25519SignatureSchema,
+  /** rotating signed prekey (Phase 13); an app without it keeps working with identity-key envelopes */
+  signedPrekey: signedPrekeySchema.optional(),
   fcmToken: z.string().min(10).max(4096).optional(),
 });
 export type RegisterDevice = z.infer<typeof registerDeviceSchema>;

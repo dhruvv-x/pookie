@@ -14,6 +14,7 @@ import type {
   NewScheduled,
   NewUser,
   RefreshRecord,
+  RotatePrekeyResult,
   RefreshStore,
   ScheduledRecord,
   ScheduledStore,
@@ -83,6 +84,7 @@ export class MemoryDeviceStore implements DeviceStore {
       identityKey: fields.identityKey,
       signingKey: fields.signingKey,
       identityKeySignature: fields.identityKeySignature,
+      ...(fields.signedPrekey ? { signedPrekey: { ...fields.signedPrekey, createdAt: now } } : {}),
       lastSeenAt: now,
       createdAt: now,
     };
@@ -92,9 +94,29 @@ export class MemoryDeviceStore implements DeviceStore {
   async reactivate(id: string, fields: DeviceFields, now: Date) {
     const d = this.devices.get(id);
     if (!d) throw new AppError(404, 'Device not found', 'not_found');
-    Object.assign(d, fields, { lastSeenAt: now });
+    const { signedPrekey, ...rest } = fields;
+    Object.assign(d, rest, { lastSeenAt: now });
     delete d.revokedAt;
+    delete d.retiredPrekeys;
+    if (signedPrekey) d.signedPrekey = { ...signedPrekey, createdAt: now };
+    else delete d.signedPrekey;
     return { ...d };
+  }
+  async rotatePrekey(
+    id: string,
+    prekey: { id: number; publicKey: string; signature: string },
+    now: Date,
+    keepSeconds: number,
+  ): Promise<RotatePrekeyResult> {
+    const d = this.devices.get(id);
+    if (!d || d.revokedAt) return { ok: false, reason: 'missing' };
+    const oldId = d.signedPrekey?.id;
+    if (oldId !== undefined && prekey.id <= oldId) return { ok: false, reason: 'reused' };
+    const cutoff = now.getTime() - keepSeconds * 1000;
+    const kept = (d.retiredPrekeys ?? []).filter((p) => p.retiredAt.getTime() > cutoff);
+    d.retiredPrekeys = oldId !== undefined ? [...kept, { id: oldId, retiredAt: now }] : kept;
+    d.signedPrekey = { ...prekey, createdAt: now };
+    return { ok: true, retiredAt: oldId !== undefined ? now : null };
   }
   async revoke(id: string, now: Date) {
     const d = this.devices.get(id);

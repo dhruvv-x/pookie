@@ -50,6 +50,8 @@ interface DeviceLean {
   identityKey: string;
   signingKey: string;
   identityKeySignature: string;
+  signedPrekey?: { id: number; publicKey: string; signature: string; createdAt: Date };
+  retiredPrekeys?: Array<{ id: number; retiredAt: Date }>;
   fcmToken?: string;
   lastSeenAt?: Date;
   createdAt?: Date;
@@ -91,9 +93,26 @@ function toDevice(d: DeviceLean): DeviceRecord {
     lastSeenAt: d.lastSeenAt ?? d.createdAt ?? new Date(0),
     createdAt: d.createdAt ?? new Date(0),
   };
+  if (d.signedPrekey) {
+    r.signedPrekey = {
+      id: d.signedPrekey.id,
+      publicKey: d.signedPrekey.publicKey,
+      signature: d.signedPrekey.signature,
+      createdAt: d.signedPrekey.createdAt,
+    };
+  }
+  if (d.retiredPrekeys && d.retiredPrekeys.length > 0) {
+    r.retiredPrekeys = d.retiredPrekeys.map((p) => ({ id: p.id, retiredAt: p.retiredAt }));
+  }
   if (d.fcmToken) r.fcmToken = d.fcmToken;
   if (d.revokedAt) r.revokedAt = d.revokedAt;
   return r;
+}
+
+/** Mongo fields of a device: the signed prekey gets its server-side creation time. */
+function deviceDocFields(fields: DeviceFields, now: Date): Record<string, unknown> {
+  const { signedPrekey, ...rest } = fields;
+  return { ...rest, ...(signedPrekey ? { signedPrekey: { ...signedPrekey, createdAt: now } } : {}) };
 }
 
 function toRefresh(d: RefreshLean): RefreshRecord {
@@ -186,7 +205,7 @@ export function createMongoDeviceStore(): DeviceStore {
         const doc = await Device.create({
           user: oid(userId),
           deviceId: deviceUuid,
-          ...fields,
+          ...deviceDocFields(fields, now),
           lastSeenAt: now,
         });
         const lean = doc.toObject() as unknown as DeviceLean;
@@ -199,11 +218,33 @@ export function createMongoDeviceStore(): DeviceStore {
     async reactivate(id, fields: DeviceFields, now) {
       const doc = (await Device.findByIdAndUpdate(
         oid(id),
-        { $set: { ...fields, lastSeenAt: now }, $unset: { revokedAt: 1 } },
+        {
+          $set: { ...deviceDocFields(fields, now), lastSeenAt: now },
+          // a fresh login starts a fresh prekey history (docs/PROTOCOL.md section 26.2)
+          $unset: { revokedAt: 1, retiredPrekeys: 1, ...(fields.signedPrekey ? {} : { signedPrekey: 1 }) },
+        },
         { new: true },
       ).lean()) as DeviceLean | null;
       if (!doc) throw new AppError(404, 'Device not found', 'not_found');
       return toDevice(doc);
+    },
+    async rotatePrekey(id, prekey, now, keepSeconds) {
+      for (let attempt = 0; attempt < 3; attempt++) {
+        const cur = (await Device.findOne({ _id: oid(id), revokedAt: null }).lean()) as DeviceLean | null;
+        if (!cur) return { ok: false, reason: 'missing' };
+        const oldId = cur.signedPrekey?.id;
+        if (oldId !== undefined && prekey.id <= oldId) return { ok: false, reason: 'reused' };
+        const cutoff = now.getTime() - keepSeconds * 1000;
+        const kept = (cur.retiredPrekeys ?? []).filter((p) => p.retiredAt.getTime() > cutoff);
+        const retired = oldId !== undefined ? [...kept, { id: oldId, retiredAt: now }] : kept;
+        // optimistic concurrency: only apply if nobody rotated in between
+        const res = await Device.updateOne(
+          { _id: oid(id), revokedAt: null, ...(oldId !== undefined ? { 'signedPrekey.id': oldId } : { signedPrekey: null }) },
+          { $set: { signedPrekey: { ...prekey, createdAt: now }, retiredPrekeys: retired } },
+        );
+        if (res.modifiedCount > 0) return { ok: true, retiredAt: oldId !== undefined ? now : null };
+      }
+      return { ok: false, reason: 'reused' };
     },
     async revoke(id, now) {
       const res = await Device.updateOne({ _id: oid(id), revokedAt: null }, { $set: { revokedAt: now } });
@@ -307,6 +348,7 @@ function toWire(m: MessageLean): WireMessage {
   if (m.envelopes) {
     wire.envelopes = m.envelopes.map((e) => ({
       deviceId: e.deviceId,
+      ...(e.prekeyId !== undefined && e.prekeyId !== null ? { prekeyId: e.prekeyId } : {}),
       ephemeralPublicKey: e.ephemeralPublicKey,
       nonce: e.nonce,
       ciphertext: e.ciphertext,

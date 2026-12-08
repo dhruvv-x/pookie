@@ -9,6 +9,7 @@ import { MESSAGE_CLASSES, SCHEDULE_STATUSES } from '@pookie/shared';
 const scheduledEnvelopeSchema = new Schema(
   {
     deviceId: { type: String, required: true },
+    prekeyId: { type: Number },
     ephemeralPublicKey: { type: String, required: true },
     nonce: { type: String, required: true },
     ciphertext: { type: String, required: true },

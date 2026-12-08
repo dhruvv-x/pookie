@@ -15,6 +15,24 @@ const deviceSchema = new Schema(
     signingKey: { type: String, required: true },
     /** Ed25519 signature by signingKey over identityKey (binds the two keys) */
     identityKeySignature: { type: String, required: true },
+    /** current rotating signed prekey, public part (docs/PROTOCOL.md section 26) */
+    signedPrekey: {
+      type: new Schema(
+        {
+          id: { type: Number, required: true },
+          publicKey: { type: String, required: true },
+          signature: { type: String, required: true },
+          createdAt: { type: Date, required: true },
+        },
+        { _id: false },
+      ),
+      default: undefined,
+    },
+    /** earlier prekeys the server still accepts for a while (section 26.4) */
+    retiredPrekeys: {
+      type: [new Schema({ id: { type: Number, required: true }, retiredAt: { type: Date, required: true } }, { _id: false })],
+      default: undefined,
+    },
     fcmToken: { type: String },
     lastSeenAt: { type: Date, default: Date.now },
     revokedAt: { type: Date },

@@ -85,3 +85,14 @@ export const KEY_SIZES = {
   ed25519Signature: 64,
   xchachaNonce: 24,
 } as const;
+
+/** Rotating signed prekeys (docs/PROTOCOL.md section 26). */
+export const PREKEY = {
+  /** a device rotates its signed prekey when the current one is this old */
+  rotateDays: 7,
+  /** the server accepts a RETIRED prekey id this long after it was retired */
+  acceptRetiredSeconds: 24 * 60 * 60,
+  /** a device deletes a retired private key only this long after retirement (window + clock margin) */
+  deleteAfterSeconds: 25 * 60 * 60,
+  maxId: 0xffffffff,
+} as const;

@@ -3,6 +3,8 @@
  * (docs/PROTOCOL.md section 2). Done on the server so that nobody can publish a key list that the
  * owner's own signing key did not vouch for.
  */
+import { spkSignedBytes, type SignedPrekey } from '@pookie/shared';
+
 interface SodiumLike {
   ready: Promise<void>;
   crypto_sign_verify_detached(signature: Uint8Array, message: Uint8Array, publicKey: Uint8Array): boolean;
@@ -37,6 +39,23 @@ export async function verifyDeviceKeySignature(keys: DeviceKeyMaterial): Promise
     const signature = new Uint8Array(Buffer.from(keys.identityKeySignature, 'base64'));
     if (identity.length !== 32 || signingKey.length !== 32 || signature.length !== 64) return false;
     return sodium.crypto_sign_verify_detached(signature, identity, signingKey);
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Verifies that a signed prekey was made by the device owner: Ed25519 signature by the device signing key over
+ * `spkSignedBytes(id, publicKey)` (docs/PROTOCOL.md section 26.1).
+ */
+export async function verifyPrekeySignature(signingKeyB64: string, prekey: SignedPrekey): Promise<boolean> {
+  try {
+    const sodium = await loadSodium();
+    const signingKey = new Uint8Array(Buffer.from(signingKeyB64, 'base64'));
+    const publicKey = new Uint8Array(Buffer.from(prekey.publicKey, 'base64'));
+    const signature = new Uint8Array(Buffer.from(prekey.signature, 'base64'));
+    if (signingKey.length !== 32 || publicKey.length !== 32 || signature.length !== 64) return false;
+    return sodium.crypto_sign_verify_detached(signature, spkSignedBytes(prekey.id, publicKey), signingKey);
   } catch {
     return false;
   }

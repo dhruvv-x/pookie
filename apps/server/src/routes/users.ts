@@ -4,7 +4,7 @@ import type { LookupResponse } from '@pookie/shared';
 import { getAuth, requireAuth } from '../middleware/auth';
 import { makeLimiter } from '../middleware/rateLimit';
 import type { AuthDeps } from '../services/auth';
-import { listPublicDevices } from '../services/devices';
+import { listPublicDevices, publicPrekeyOf } from '../services/devices';
 import { blockUser, listBlockedUsers, reportUser, unblockUser } from '../services/moderation';
 import type { ModerationDeps } from '../services/moderation';
 import { notFound } from '../utils/errors';
@@ -32,6 +32,7 @@ export function createUsersRouter(deps: AuthDeps, moderation?: Omit<ModerationDe
         identityKey: d.identityKey,
         signingKey: d.signingKey,
         identityKeySignature: d.identityKeySignature,
+        ...publicPrekeyOf(d),
       })),
     };
     res.json(body);

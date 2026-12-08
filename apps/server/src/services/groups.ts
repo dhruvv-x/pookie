@@ -14,6 +14,7 @@ import type { GroupSummary } from '@pookie/shared';
 import type { Notifier } from '../realtime/notifier';
 import type { DeviceStore, GroupMemberRecord, GroupRecord, GroupStore, MessageStore, UserStore } from '../stores/types';
 import { badRequest, forbidden, notFound } from '../utils/errors';
+import { publicPrekeyOf } from './devices';
 
 export interface GroupDeps {
   groups: GroupStore;
@@ -264,7 +265,7 @@ export async function transferGroupOwnership(
 broadcastGroupChange(deps, updatedMembers, group.id, group.senderKeyEpoch, 'owner_transferred');
 return toSummary(group, 'admin', updatedMembers);
 }
-export interface GroupDeviceItem { userId: string; deviceId: string; identityKey: string; signingKey: string; identityKeySignature: string; }
+export interface GroupDeviceItem { userId: string; deviceId: string; identityKey: string; signingKey: string; identityKeySignature: string; signedPrekey?: { id: number; publicKey: string; signature: string }; }
 
 export async function listGroupDevices(
   deps: GroupDeps,
@@ -290,6 +291,7 @@ deviceId: d.deviceId,
 identityKey: d.identityKey,
 signingKey: d.signingKey,
 identityKeySignature: d.identityKeySignature,
+...publicPrekeyOf(d),
 });
 }
 }

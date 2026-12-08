@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import type { RegisterDevice } from '@pookie/shared';
+import { spkSignedBytes, type RegisterDevice, type SignedPrekey } from '@pookie/shared';
 import type { AuthDeps } from '../services/auth';
 import type { GoogleIdentity, GoogleVerifier } from '../services/google';
 import { createTokenService } from '../services/tokens';
@@ -35,6 +35,31 @@ export async function makeDevice(name = 'Pixel'): Promise<RegisterDevice> {
     signingKey: b64(signing.publicKey),
     identityKeySignature: b64(s.crypto_sign_detached(identity.publicKey, signing.privateKey)),
   };
+}
+
+/** A device plus a function that makes valid signed prekeys for it (docs/PROTOCOL.md section 26). */
+export async function makeDeviceWithPrekeys(name = 'Pixel'): Promise<{
+  device: RegisterDevice;
+  prekey: (id: number, signWith?: 'device' | 'other') => SignedPrekey;
+}> {
+  const s = await sodium();
+  const identity = s.crypto_box_keypair();
+  const signing = s.crypto_sign_keypair();
+  const other = s.crypto_sign_keypair();
+  const base: RegisterDevice = {
+    deviceId: randomUUID(),
+    name,
+    platform: 'android',
+    identityKey: b64(identity.publicKey),
+    signingKey: b64(signing.publicKey),
+    identityKeySignature: b64(s.crypto_sign_detached(identity.publicKey, signing.privateKey)),
+  };
+  const prekey = (id: number, signWith: 'device' | 'other' = 'device'): SignedPrekey => {
+    const pair = s.crypto_box_keypair();
+    const key = signWith === 'device' ? signing.privateKey : other.privateKey;
+    return { id, publicKey: b64(pair.publicKey), signature: b64(s.crypto_sign_detached(spkSignedBytes(id, pair.publicKey), key)) };
+  };
+  return { device: base, prekey };
 }
 
 /** Same device but signed by a DIFFERENT signing key (what an attacker would send). */

@@ -1,6 +1,6 @@
 import { z } from 'zod';
 import { LIMITS } from './constants';
-import { objectIdSchema, registerDeviceSchema } from './schemas';
+import { objectIdSchema, registerDeviceSchema, type SignedPrekey } from './schemas';
 import { utf8ByteLength } from './text';
 
 export const PASSWORD_MIN_LENGTH = 8;
@@ -91,6 +91,8 @@ export interface LookupDevice {
   identityKey: string;
   signingKey: string;
   identityKeySignature: string;
+  /** current rotating signed prekey, when the device has one (docs/PROTOCOL.md section 26) */
+  signedPrekey?: SignedPrekey;
 }
 
 export interface LookupResponse {

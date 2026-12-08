@@ -48,6 +48,9 @@ export interface DeviceRecord {
   identityKey: string;
   signingKey: string;
   identityKeySignature: string;
+  /** current rotating signed prekey (docs/PROTOCOL.md section 26) */
+  signedPrekey?: { id: number; publicKey: string; signature: string; createdAt: Date };
+  retiredPrekeys?: Array<{ id: number; retiredAt: Date }>;
   fcmToken?: string;
   lastSeenAt: Date;
   createdAt: Date;
@@ -56,8 +59,12 @@ export interface DeviceRecord {
 
 export type DeviceFields = Pick<
   RegisterDevice,
-  'name' | 'platform' | 'identityKey' | 'signingKey' | 'identityKeySignature' | 'fcmToken'
+  'name' | 'platform' | 'identityKey' | 'signingKey' | 'identityKeySignature' | 'fcmToken' | 'signedPrekey'
 >;
+
+export type RotatePrekeyResult =
+  | { ok: true; retiredAt: Date | null }
+  | { ok: false; reason: 'missing' | 'reused' };
 
 export interface DeviceStore {
   /** null when missing OR revoked */
@@ -70,6 +77,16 @@ export interface DeviceStore {
   create(userId: string, deviceUuid: string, fields: DeviceFields, now: Date): Promise<DeviceRecord>;
   /** Overwrites keys/name and clears revokedAt. */
   reactivate(id: string, fields: DeviceFields, now: Date): Promise<DeviceRecord>;
+  /**
+   * Makes `prekey` the current signed prekey of an ACTIVE device and retires the previous one (`retiredAt = now`).
+   * Entries retired more than `keepSeconds` ago are dropped. `reused` when `prekey.id` is not greater than the current id.
+   */
+  rotatePrekey(
+    id: string,
+    prekey: { id: number; publicKey: string; signature: string },
+    now: Date,
+    keepSeconds: number,
+  ): Promise<RotatePrekeyResult>;
   /** true if the device was active and is now revoked */
   revoke(id: string, now: Date): Promise<boolean>;
   /** returns the ids of devices that were active and are now revoked */

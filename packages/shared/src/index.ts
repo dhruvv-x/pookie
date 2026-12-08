@@ -8,3 +8,4 @@ export * from './payload';
 export * from './groups';
 export * from './scheduled';
 export * from './moderation';
+export * from './prekey';

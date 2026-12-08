@@ -3,6 +3,7 @@ import { deviceIdParamSchema, pushTokenSchema } from '@pookie/shared';
 import type { DeviceInfo } from '@pookie/shared';
 import { getAuth, requireAuth } from '../middleware/auth';
 import { logoutDevice } from '../services/auth';
+import { rotateSignedPrekey } from '../services/devices';
 import type { AuthDeps } from '../services/auth';
 import { notFound } from '../utils/errors';
 
@@ -32,6 +33,12 @@ export function createDevicesRouter(deps: AuthDeps): Router {
     const ok = await deps.devices.setPushToken(auth.deviceDbId, token);
     if (!ok) throw notFound('Device not found');
     res.status(204).end();
+  });
+
+  // Phase 13: THIS device publishes a new signed prekey (docs/PROTOCOL.md section 26.2).
+  router.put('/me/prekey', async (req, res) => {
+    const auth = getAuth(req);
+    res.json(await rotateSignedPrekey(deps, auth.deviceDbId, req.body));
   });
 
   // Logs out ONE device (also works for the current one). Only the owner's own devices are reachable.
